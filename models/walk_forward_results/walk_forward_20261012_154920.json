@@ -1,0 +1,32 @@
+{
+  "params_file": "models/binary_search_results/champion_params_20260718_155350.json",
+  "params": {
+    "window_size": 30,
+    "horizon": 12,
+    "take_profit": 0.01,
+    "stop_loss": 0.008,
+    "classifier": "xgboost",
+    "n_estimators": 200,
+    "max_depth": 10,
+    "min_precision": 0.5
+  },
+  "min_price": 10.0,
+  "threshold": 0.8142310976982117,
+  "n_symbols": 395,
+  "n_samples": 428985,
+  "date_range": [
+    "2022-02-04",
+    "2024-11-22"
+  ],
+  "n_folds": 8,
+  "roc_auc_mean": 0.5394370632493176,
+  "roc_auc_min": 0.5213620385777697,
+  "roc_auc_max": 0.5515736067443866,
+  "pr_lift_mean": 1.0498921542709003,
+  "top5_lift_mean": 0.039718288402257114,
+  "top5_lift_positive_folds": 7,
+  "top5_live_ret_mean": 0.0017090074252337217,
+  "top5_live_edge_mean": 0.00015757125220261514,
+  "top5_live_edge_positive_folds": 5,
+  "legacy_roc_auc": 0.6015928526614069
+}

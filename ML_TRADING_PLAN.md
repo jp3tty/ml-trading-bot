@@ -690,12 +690,16 @@ pip install scikit-learn xgboost pycatch22 pyarrow joblib pandas numpy
 ### Phase 7: BUY Model Improvement 🔄 Active (started 2026-09-28)
 Losses trace to entry quality, not exits (see 2026-09-01 backtest), so Phase 7 targets the BUY model. Order of work and status:
 - [x] **Step 1 — Walk-forward validation (2026-10-12).** `ml/walk_forward.py` splits by date with purging. Legacy split overstated ROC-AUC by ~0.05. See "Phase 7 progress" under Next Steps.
-- [ ] **Step 2 — Score models on simulated live-rules P&L** (−2%/+2.5% brackets, 12-bar max hold, top-5 per run) instead of precision at a floor. Break-even win rate ≈ 44%.
-- [ ] **Step 3 — Align training labels with live exits** (TP 2.5% / SL 2.0% / 12 bars instead of 1.0% / 0.8%). Consider restricting training to names that would pass today's ≥$10 / ≥$100M-a-day watchlist filter.
+- [~] **Step 2 — Score models on simulated live-rules P&L** (−2%/+2.5% brackets, 12-bar max hold, top-5 per run) instead of precision at a floor. Break-even win rate ≈ 44%. *Partly done 2026-10-12:* `walk_forward.py` now reports the live-rules return of the top-5 picks per bar vs all names (the "return edge"). Still missing: slots, cooldown, and per-run (not per-bar) selection.
+- [~] **Step 3 — Align training labels with live exits.** *First attempt 2026-10-12 (TP 2.5% / SL 2.0% / 12 bars): rejected.* AUC rose but the return edge didn't. See "Phase 7 progress". Still to evaluate:
+  - [ ] **3a — Train on the live-rules return directly** (XGBoost regression; rank by predicted return). Reuses cached features. Try first.
+  - [ ] **3b — Volatility-scaled barriers** (TP/SL as multiples of ATR) so the label can't be won by picking volatile names.
+  - [ ] **3c — Label = TP-first vs SL-first only**, dropping time-exit rows, so the target is direction rather than "moved at all".
+  - [ ] Volatility control for any candidate: compare its return edge against a volatility-only ranking, which has a negative edge (−0.30 pts).
 - [ ] **Step 4 — Refresh data**: SPY, QQQ, IWM, all sector ETFs, a volatility proxy (VIXY or SPY realized vol), through current date. The Mac copy ends 2024-11 and has no SPY.
 - [ ] **Step 5 — Market-context features, added in groups and ablated under walk-forward**: (a) SPY trend/volatility, (b) relative strength vs SPY and sector, (c) relative volume, gap, time of day. Hyperparameters fixed at champion values — no full grid.
 - [x] **Step 6 — Cheap regime-filter test on live trades (2026-10-12).** Rejected — no filter helped. See "Phase 7 progress".
-- [ ] **Step 7 — Decide against criteria set in advance**: deploy only if walk-forward ROC-AUC ≥ 0.62 in most folds *and* simulated live-rules P&L is positive in most folds. Otherwise consider a rules-based entry instead of more ML tuning.
+- [ ] **Step 7 — Decide against criteria set in advance**: deploy only if the walk-forward **top-5 return edge is positive in most folds and large enough to matter** (target ≥ +0.10 pts/trade), with simulated live-rules P&L positive in most folds. ROC-AUC is secondary: step 3 showed it can rise with no return edge (revised 2026-10-28; was "ROC-AUC ≥ 0.62"). Otherwise consider a rules-based entry instead of more ML tuning.
 - [ ] Ensemble multiple models (deferred until a single model clears step 7)
 - [ ] Live trading (with small position sizes)
 
@@ -944,6 +948,17 @@ The leak inflated ROC-AUC by ~0.05, and the "50% precision" doesn't hold on late
 | Stock 20d return > SPY's | 53 | −2.28% | −0.32% | 0.99 |
 
 Every filter kept *worse* trades than it skipped. The same held on names ≥ $10 only. In the live trades, losses concentrate in extended entries: by RSI-at-entry quartile, average returns were +0.1% / −1.0% / −1.7% / −2.4%. 447k historical 4h bars (≥ $10, live brackets) show the same direction but only ~0.15 pts (RSI < 30 → +0.16%, RSI > 80 → +0.02%). So no RSI cap either. Since the 2026-09-01 watchlist filter: 26 trades, +$18, 50% win (small sample).
+
+**Step 3 — Live-aligned labels: higher AUC, no return edge (2026-10-12).** `walk_forward.py` gained `--take-profit/--stop-loss/--horizon/--min-price`. It also reports a label-independent yardstick: the live-rules return of the top-5 picks per bar vs all names. Same 395 symbols, bars ≥ $10, 8 folds:
+
+| | A: current labels (+1.0% / −0.8%) | B: live labels (+2.5% / −2.0%) |
+|---|---|---|
+| Walk-forward ROC-AUC | 0.539 (0.521–0.552) | 0.593 (0.574–0.611) |
+| Top-5 hit-rate lift | +4.0 pts, 7/8 folds | +7.1 pts, 8/8 folds |
+| Top-5 live-rules return | +0.171%/trade | +0.156%/trade |
+| **Top-5 return edge vs all names** | **+0.016 pts** (5/8 folds) | **+0.001 pts** (3/8 folds) |
+
+Why B scores better without earning more: "hit +2.5% before −2.0%" is cheapest to predict by picking stocks that move a lot in either direction. Ranking by trailing volatility alone reproduces about half of B's hit-rate lift (+3.2 pts). Its picks hit the stop 59% of the time vs 43% for all names, and return −0.16% vs +0.14%/trade. **Lesson: judge models by the return edge, not AUC or precision.** Neither model picks stocks that beat the average stock under the live brackets, consistent with the ~breakeven live book since 2026-09-01. Candidates 3a–3c are listed in the Phase 7 checklist. If none shows a consistent positive return edge, that is the trigger for the step 7 rules-based fallback. Results: `models/walk_forward_results/walk_forward_20261012_154920.*` (A) and `walk_forward_20261012_172832.*` (B).
 
 ### Completed — Full Search Evaluation (2026-07-12 → 2026-07-25)
 
