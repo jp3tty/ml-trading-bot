@@ -692,9 +692,9 @@ Losses trace to entry quality, not exits (see 2026-09-01 backtest), so Phase 7 t
 - [x] **Step 1 — Walk-forward validation (2026-10-12).** `ml/walk_forward.py` splits by date with purging. Legacy split overstated ROC-AUC by ~0.05. See "Phase 7 progress" under Next Steps.
 - [~] **Step 2 — Score models on simulated live-rules P&L** (−2%/+2.5% brackets, 12-bar max hold, top-5 per run) instead of precision at a floor. Break-even win rate ≈ 44%. *Partly done 2026-10-12:* `walk_forward.py` now reports the live-rules return of the top-5 picks per bar vs all names (the "return edge"). Still missing: slots, cooldown, and per-run (not per-bar) selection.
 - [~] **Step 3 — Align training labels with live exits.** *First attempt 2026-10-12 (TP 2.5% / SL 2.0% / 12 bars): rejected.* AUC rose but the return edge didn't. See "Phase 7 progress". Still to evaluate:
-  - [ ] **3a — Train on the live-rules return directly** (XGBoost regression; rank by predicted return). Reuses cached features. Try first.
-  - [ ] **3b — Volatility-scaled barriers** (TP/SL as multiples of ATR) so the label can't be won by picking volatile names.
-  - [ ] **3c — Label = TP-first vs SL-first only**, dropping time-exit rows, so the target is direction rather than "moved at all".
+  - [x] **3a — Train on the live-rules return directly — rejected (2026-11-23).** XGBoost regressor, rank by predicted return. Top-5 return edge −0.036 pts, positive in 1/8 folds (only the 18-day stub); a depth-4 rerun gave −0.075 pts (2/8). See "Phase 7 progress".
+  - [ ] *Deprioritized (2026-11-23) — another label variant on the same features; 3a indicates the label isn't the bottleneck.* **3b — Volatility-scaled barriers** (TP/SL as multiples of ATR) so the label can't be won by picking volatile names.
+  - [ ] *Deprioritized (2026-11-23) — same reason as 3b.* **3c — Label = TP-first vs SL-first only**, dropping time-exit rows, so the target is direction rather than "moved at all".
   - [ ] Volatility control for any candidate: compare its return edge against a volatility-only ranking, which has a negative edge (−0.30 pts).
 - [ ] **Step 4 — Refresh data**: SPY, QQQ, IWM, all sector ETFs, a volatility proxy (VIXY or SPY realized vol), through current date. The Mac copy ends 2024-11 and has no SPY.
 - [ ] **Step 5 — Market-context features, added in groups and ablated under walk-forward**: (a) SPY trend/volatility, (b) relative strength vs SPY and sector, (c) relative volume, gap, time of day. Hyperparameters fixed at champion values — no full grid.
@@ -959,6 +959,16 @@ Every filter kept *worse* trades than it skipped. The same held on names ≥ $10
 | **Top-5 return edge vs all names** | **+0.016 pts** (5/8 folds) | **+0.001 pts** (3/8 folds) |
 
 Why B scores better without earning more: "hit +2.5% before −2.0%" is cheapest to predict by picking stocks that move a lot in either direction. Ranking by trailing volatility alone reproduces about half of B's hit-rate lift (+3.2 pts). Its picks hit the stop 59% of the time vs 43% for all names, and return −0.16% vs +0.14%/trade. **Lesson: judge models by the return edge, not AUC or precision.** Neither model picks stocks that beat the average stock under the live brackets, consistent with the ~breakeven live book since 2026-09-01. Candidates 3a–3c are listed in the Phase 7 checklist. If none shows a consistent positive return edge, that is the trigger for the step 7 rules-based fallback. Results: `models/walk_forward_results/walk_forward_20261012_154920.*` (A) and `walk_forward_20261012_172832.*` (B).
+
+**Step 3a — Regress on live-rules return: no edge (2026-11-23).** `ml/walk_forward_regression.py` fits an XGBoost regressor on each bar's live-rules return (same cache, folds, purging and top-5 yardstick as `walk_forward.py`) and adds two controls: per-bar Spearman IC, and a volatility-only ranking. Same 357 symbols ≥ $10, 428,985 samples, 8 folds:
+
+| | A: classifier (+1.0% / −0.8%) | 3a: regressor, depth 10 | 3a: regressor, depth 4 |
+|---|---|---|---|
+| Top-5 return edge vs all names | +0.016 pts (5/8) | **−0.036 pts (1/8)** | **−0.075 pts (2/8)** |
+| Per-bar IC | — | −0.001 (−0.023 to +0.027) | +0.000 (−0.029 to +0.044) |
+| Volatility-only control | −0.30 pts | −0.265 pts | −0.265 pts |
+
+The regressor avoids the volatility trap that sank the live-label classifier but its picks still trail the average name in all 7 full-length folds at depth 10 (−0.03 to −0.11 pts); the only positive fold is the 18-day Nov 2024 stub. The depth-4 rerun (400 trees) rules out overfitting as the cause: 2/8 positive folds, IC ≈ 0. **Three different targets (A, B, 3a) all give ≈ zero return edge on the same 622 per-symbol features, so the bottleneck is the features, not the label.** 3b/3c (more label variants) deprioritized; next is Step 4 (data refresh) → Step 5 (market-context features). Note: the summary's fold mean weights the 18-day stub equally with full folds. Results: `models/walk_forward_results/walk_forward_reg_20261123_092753.*` (depth 10) and `walk_forward_reg_20261123_094555.*` (depth 4).
 
 ### Completed — Full Search Evaluation (2026-07-12 → 2026-07-25)
 
