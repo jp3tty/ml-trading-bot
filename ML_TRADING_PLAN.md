@@ -696,8 +696,8 @@ Losses trace to entry quality, not exits (see 2026-09-01 backtest), so Phase 7 t
   - [ ] *Deprioritized (2026-11-23) — another label variant on the same features; 3a indicates the label isn't the bottleneck.* **3b — Volatility-scaled barriers** (TP/SL as multiples of ATR) so the label can't be won by picking volatile names.
   - [ ] *Deprioritized (2026-11-23) — same reason as 3b.* **3c — Label = TP-first vs SL-first only**, dropping time-exit rows, so the target is direction rather than "moved at all".
   - [ ] Volatility control for any candidate: compare its return edge against a volatility-only ranking, which has a negative edge (−0.30 pts).
-- [ ] **Step 4 — Refresh data**: SPY, QQQ, IWM, all sector ETFs, a volatility proxy (VIXY or SPY realized vol), through current date. The Mac copy ends 2024-11 and has no SPY.
-- [ ] **Step 5 — Market-context features, added in groups and ablated under walk-forward**: (a) SPY trend/volatility, (b) relative strength vs SPY and sector, (c) relative volume, gap, time of day. Hyperparameters fixed at champion values — no full grid.
+- [x] **Step 4 — Refresh data (2026-11-23).** `data_collection/refresh_data.py`: SIP feed, 2022-01-03 → 2026-11-23, 1,079 stocks (233 funds excluded with the live watchlist's `_FUND_NAME_RE`) in `saved_data/historical_4h_2026/`, plus SPY, QQQ, IWM, DIA, 11 sector SPDRs and VIXY (4h + daily) in `saved_data/market_context/`. Regular-hours filter applied on load. New baseline: top-5 return edge +0.076 pts, 12/15 full folds. See "Phase 7 progress".
+- [ ] **Step 5 — Market-context features, added in groups and ablated under walk-forward**: (a) SPY trend/volatility, (b) relative strength vs SPY and sector, (c) relative volume, gap, time of day. Hyperparameters fixed at champion values — no full grid. *Baseline to beat (2026-11-24): top-5 return edge +0.076 pts, 12/15 full folds, on `historical_4h_2026`.*
 - [x] **Step 6 — Cheap regime-filter test on live trades (2026-10-12).** Rejected — no filter helped. See "Phase 7 progress".
 - [ ] **Step 7 — Decide against criteria set in advance**: deploy only if the walk-forward **top-5 return edge is positive in most folds and large enough to matter** (target ≥ +0.10 pts/trade), with simulated live-rules P&L positive in most folds. ROC-AUC is secondary: step 3 showed it can rise with no return edge (revised 2026-10-28; was "ROC-AUC ≥ 0.62"). Otherwise consider a rules-based entry instead of more ML tuning.
 - [ ] Ensemble multiple models (deferred until a single model clears step 7)
@@ -969,6 +969,25 @@ Why B scores better without earning more: "hit +2.5% before −2.0%" is cheapest
 | Volatility-only control | −0.30 pts | −0.265 pts | −0.265 pts |
 
 The regressor avoids the volatility trap that sank the live-label classifier but its picks still trail the average name in all 7 full-length folds at depth 10 (−0.03 to −0.11 pts); the only positive fold is the 18-day Nov 2024 stub. The depth-4 rerun (400 trees) rules out overfitting as the cause: 2/8 positive folds, IC ≈ 0. **Three different targets (A, B, 3a) all give ≈ zero return edge on the same 622 per-symbol features, so the bottleneck is the features, not the label.** 3b/3c (more label variants) deprioritized; next is Step 4 (data refresh) → Step 5 (market-context features). Note: the summary's fold mean weights the 18-day stub equally with full folds. Results: `models/walk_forward_results/walk_forward_reg_20261123_092753.*` (depth 10) and `walk_forward_reg_20261123_094555.*` (depth 4).
+
+**Step 4 — Data refresh and new baseline (2026-11-23/24).** `data_collection/refresh_data.py` re-downloaded full history (not appended — `adjustment='all'` re-adjusts old bars for every split/dividend since 2024-11) into new folders so the Nov-2024 IEX snapshot stays reproducible. SIP was available on the account, so volume is full consolidated volume. All 1,079 stocks and 16 market-context tickers saved, 0 failures, 39 stale >30 days (delisted/acquired — kept to avoid survivorship bias). Run record: `saved_data/historical_4h_2026/_manifest.json`.
+
+Differences from the old data, and how they're handled:
+- **Extended hours.** SIP fills pre-market (08:00 UTC) and after-hours bars that IEX rarely did (~4.3 vs ~2.3 bars/day), which would shrink the 12-bar horizon from ~5 to ~3 trading days. `data_collection/bar_filters.regular_hours_only()` keeps only bars overlapping 9:30–16:00 ET (12:00, 16:00, and 20:00 UTC in winter) — the old schedule. Applied automatically to every data folder except `historical_4h/`, which is read exactly as before (verified: rebuilt features match the existing cache).
+- **Volume** is ~34× IEX's (AA median). Prices differ ~0.6% from dividend re-adjustment (a constant scale per symbol; returns unaffected).
+- **Feature cache** is now keyed by data folder: new data caches to `..._combined_historical_4h_2026_rth`.
+
+New baseline — current champion (+1.0% / −0.8% labels, frozen params), 300 random symbols, bars ≥ $10, 592,940 samples, 2022-02 → 2026-11:
+
+| | Old data (IEX, → 2024-11) | New data (SIP, → 2026-11) |
+|---|---|---|
+| Walk-forward ROC-AUC | 0.539 (8 folds) | 0.541 (16 folds) |
+| Top-5 hit-rate lift | +4.0 pts (7/8) | +4.3 pts (15/16) |
+| Top-5 return edge vs all names | +0.016 pts (5/8) | **+0.076 pts (12/15 full folds)**; +0.082 incl. the 13-day stub |
+
+By period: 2023–24 folds +0.046 pts; 2025–26 folds ≈ +0.10 pts (7/8 positive). **New baseline for every Step 5 change: top-5 return edge +0.076 pts over 15 full folds.** Caveats: the edge is relative — absolute top-5 return is only +0.072%/trade, and negative in the Aug–Nov 2026 selloff (−0.06% vs −0.10% all names); the simulation fills stops exactly at −2% (no gap-through) and picks top-5 per bar rather than per run; no volatility-only control on this data yet; symbol set differs from the old 395. Results: `models/walk_forward_results/walk_forward_20261124_190714.*`.
+
+Open items before anything trained on this data goes live: (1) live bars come from IEX (`alpaca_trading.py` `get_historical_data`, `feed="iex"`) — volume features would see ~1/30th of training volume; (2) apply `regular_hours_only()` in live inference too. Keep `pycatch22` at 0.4.x: 1.0 returns the 22 features in a different order.
 
 ### Completed — Full Search Evaluation (2026-07-12 → 2026-07-25)
 
