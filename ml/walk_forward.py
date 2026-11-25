@@ -49,6 +49,7 @@ from sklearn.preprocessing import StandardScaler
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ml.binary_feature_builder import BinaryFeatureBuilder
 from ml.binary_search import BinaryHyperparameterSearch
+from data_collection.bar_filters import LEGACY_DIRS, regular_hours_only, wants_regular_hours
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -102,7 +103,10 @@ def build_symbol(args):
     """
     filepath, params, cache_dir = args
     symbol = os.path.splitext(os.path.basename(filepath))[0]
-    cache_path = os.path.join(cache_dir, _cache_key(params), f"{symbol}.npz") if cache_dir else None
+    data_tag = os.path.basename(os.path.dirname(os.path.abspath(filepath)))
+    rth = wants_regular_hours(data_tag)
+    key = _cache_key(params) + ('' if data_tag in LEGACY_DIRS else f"_{data_tag}_rth")
+    cache_path = os.path.join(cache_dir, key, f"{symbol}.npz") if cache_dir else None
 
     if cache_path and os.path.exists(cache_path):
         d = np.load(cache_path)
@@ -110,6 +114,8 @@ def build_symbol(args):
 
     try:
         df = pd.read_parquet(filepath)
+        if rth:
+            df = regular_hours_only(df)
         if len(df) < 100:
             return None
         fb = BinaryFeatureBuilder(
