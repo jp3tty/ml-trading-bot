@@ -7,7 +7,7 @@ Streaming, FinViz scanning, and pattern-based bar logic live under Streaming_Met
 import logging
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import alpaca_trade_api as tradeapi
 from alpaca_trade_api.rest import TimeFrame
@@ -68,17 +68,27 @@ class AlpacaConnection:
     def get_account(self):
         return self.api.get_account()
 
-    def get_historical_data(self, symbol, days=1, timeframe=TimeFrame.Minute):
-        """Get historical bars."""
+    def get_historical_data(self, symbol, days=1, timeframe=TimeFrame.Minute, feed="iex"):
+        """Get historical bars (split/dividend-adjusted, like the training data).
+
+        feed="iex" (default) or "sip". The free plan blocks SIP bars from the
+        last 15 minutes, so SIP requests end 16 minutes ago; IEX requests keep
+        the date-only end, which already includes today's bars.
+        """
         end = datetime.now()
         start = end - timedelta(days=days)
+        if feed == "sip":
+            end_arg = (datetime.now(timezone.utc) - timedelta(minutes=16)).isoformat()
+        else:
+            end_arg = end.strftime("%Y-%m-%d")
 
         bars = self.api.get_bars(
             symbol,
             timeframe,
             start=start.strftime("%Y-%m-%d"),
-            end=end.strftime("%Y-%m-%d"),
-            feed="iex",
+            end=end_arg,
+            feed=feed,
+            adjustment="all",
         ).df
 
         return bars

@@ -9,6 +9,7 @@ import pandas as pd
 from alpaca_trade_api.rest import TimeFrame, TimeFrameUnit
 
 from alpaca_trading import AlpacaConnection
+from data_collection.bar_filters import regular_hours_only, wants_regular_hours
 from ml.binary_predictor import BinaryBuyPredictor
 from ml.binary_sell_predictor import BinarySellPredictor
 from techAnalysis import TechnicalAnalysis
@@ -168,13 +169,23 @@ class MLTrader:
         must use the same timeframe or the features are meaningless.
         90 calendar days → ~120 four-hour bars, above the 92-bar minimum
         (window_size=30 + horizon=12 + 50 buffer).
+
+        Feed and bar filter follow the BUY model's training data (2026-12-01):
+        models without a 'data_dir' were trained on the legacy IEX snapshot
+        (historical_4h) and get IEX bars, unfiltered, as before; models trained
+        on any newer folder (SIP) get SIP bars filtered to regular hours.
         """
+        data_dir = self.buy_detector.model_data.get('data_dir', 'historical_4h')
+        rth = wants_regular_hours(data_dir)
         try:
             df = self.conn.get_historical_data(
                 symbol,
                 days=lookback_days,
                 timeframe=TimeFrame(4, TimeFrameUnit.Hour),
+                feed="sip" if rth else "iex",
             )
+            if rth and df is not None and not df.empty:
+                df = regular_hours_only(df)
             return df
         except Exception as e:
             logging.error(f"Error fetching recent data for {symbol}: {e}")

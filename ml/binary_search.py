@@ -21,6 +21,10 @@ from sklearn.metrics import (
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import StandardScaler
 
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from data_collection.bar_filters import regular_hours_only, wants_regular_hours
+
 # Optional XGBoost
 try:
     from xgboost import XGBClassifier
@@ -99,10 +103,13 @@ class BinaryHyperparameterSearch:
         
         all_X, all_y = [], []
         files = glob.glob(f"{self.data_dir}/*.parquet")[:max_files]
+        rth = wants_regular_hours(self.data_dir)
         
         for filepath in files:
             try:
                 df = pd.read_parquet(filepath)
+                if rth:
+                    df = regular_hours_only(df)
                 if len(df) < 100:
                     continue
                 
@@ -565,7 +572,8 @@ class BinaryHyperparameterSearch:
                 'precision': self.champion['precision'],
                 'recall':    self.champion['recall'],
                 'f1':        self.champion['f1'],
-                'win_rate':  self.champion['win_rate']
+                'win_rate':  self.champion['win_rate'],
+                'data_dir':  self.data_dir,   # live picks feed + bar filter from this
             }
             model_path = f"{self.results_dir}/champion_buy.pkl"
             joblib.dump(model_data, model_path)

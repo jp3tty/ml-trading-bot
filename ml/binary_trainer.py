@@ -21,6 +21,10 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from data_collection.bar_filters import regular_hours_only, wants_regular_hours
+
 # Optional XGBoost
 try:
     from xgboost import XGBClassifier
@@ -59,6 +63,8 @@ class BinaryModelTrainer:
             X, y: Feature matrix and binary labels
         """
         self.feature_builder = feature_builder
+        self.data_dir = data_dir
+        rth = wants_regular_hours(data_dir)
 
         all_X, all_y = [], []
         files = glob.glob(f"{data_dir}/*.parquet")
@@ -77,6 +83,8 @@ class BinaryModelTrainer:
 
             try:
                 df = pd.read_parquet(filepath)
+                if rth:
+                    df = regular_hours_only(df)
 
                 # Need sufficient data for features
                 if len(df) < 100:
@@ -297,6 +305,7 @@ class BinaryModelTrainer:
             'model': self.model,
             'scaler': self.scaler,
             'threshold': self.threshold,
+            'data_dir': getattr(self, 'data_dir', None),
             'timestamp': datetime.now().isoformat()
         }
 
