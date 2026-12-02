@@ -1,0 +1,23 @@
+{
+  "step": "3a_regression_on_live_return",
+  "cache_dir": "saved_data/feature_cache/v2_w30_h12_tp0.01_sl0.008_combined",
+  "min_price": 10.0,
+  "model": {
+    "n_estimators": 200,
+    "max_depth": 10,
+    "learning_rate": 0.1
+  },
+  "n_symbols": 357,
+  "n_samples": 428985,
+  "date_range": [
+    "2022-02-04",
+    "2024-11-22"
+  ],
+  "n_folds": 2,
+  "ic_mean": -0.0036313978675030735,
+  "roc_auc_vs_label_mean": 0.48880974403874716,
+  "top5_live_ret_mean": 0.003993505498218645,
+  "top5_live_edge_mean": 0.0002001227093064369,
+  "top5_live_edge_positive_folds": 1,
+  "vol_top5_live_edge_mean": -0.000697886946113325
+}
