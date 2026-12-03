@@ -56,6 +56,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 RESULTS_DIR = "models/walk_forward_results"
 CACHE_DIR = "saved_data/feature_cache"
 
+VOL_WINDOW = 30   # bars of trailing realized vol for the volatility-only control
+
 # Live bracket (ml_trader.py STOP_LOSS_PCT / TAKE_PROFIT_PCT) and max-hold bars
 LIVE_TP, LIVE_SL, LIVE_HOLD = 0.025, 0.020, 12
 
@@ -157,6 +159,24 @@ def build_symbol(args):
         return None
 
 
+def trailing_vol(parquet_path, times_ns):
+    """30-bar realized vol of log close returns at each sample time (NaN if unknown)."""
+    try:
+        df = pd.read_parquet(parquet_path, columns=['close'])
+        if wants_regular_hours(os.path.dirname(parquet_path)):
+            df = regular_hours_only(df)
+    except Exception:
+        return np.full(len(times_ns), np.nan)
+    idx = pd.DatetimeIndex(df.index)
+    idx = idx.tz_localize('UTC') if idx.tz is None else idx.tz_convert('UTC')
+    vol = np.log(df['close'].astype(float)).diff().rolling(VOL_WINDOW).std().values
+    pos = idx.get_indexer(pd.to_datetime(times_ns, utc=True))
+    out = np.full(len(times_ns), np.nan)
+    ok = pos >= 0
+    out[ok] = vol[pos[ok]]
+    return out
+
+
 def topk_per_bar(times, y_true, y_proba, live_ret, k):
     """At each bar timestamp, take the k highest-scored symbols. Returns their
     label hit rate and mean live-rules return, the all-symbol equivalents over
@@ -169,7 +189,20 @@ def topk_per_bar(times, y_true, y_proba, live_ret, k):
     return top['y'].mean(), df['y'].mean(), top['r'].mean(), df['r'].mean(), len(top)
 
 
-def evaluate(searcher, params, threshold, X_tr, y_tr, X_te, y_te, t_te, r_te, top_k):
+def topk_calm_half(times, y_proba, vol, live_ret, k):
+    """Model top-k drawn only from each bar's calmer half (vol <= that bar's median).
+    Same bars as topk_per_bar (bars with more than k names); names with unknown
+    vol are excluded. Returns (mean live-rules return of the picks, number of picks)."""
+    df = pd.DataFrame({'t': times, 'p': y_proba, 'v': vol, 'r': live_ret})
+    df = df[df.groupby('t')['t'].transform('size') > k]
+    if df.empty:
+        return np.nan, 0
+    calm = df[df['v'] <= df.groupby('t')['v'].transform('median')]
+    top = calm.sort_values('p', ascending=False).groupby('t').head(k)
+    return top['r'].mean(), len(top)
+
+
+def evaluate(searcher, params, threshold, X_tr, y_tr, X_te, y_te, t_te, r_te, v_te, top_k):
     scaler = StandardScaler()
     X_tr = scaler.fit_transform(X_tr)
     X_te = scaler.transform(X_te)
@@ -181,6 +214,12 @@ def evaluate(searcher, params, threshold, X_tr, y_tr, X_te, y_te, t_te, r_te, to
     pr_auc = average_precision_score(y_te, proba)
     fired = proba >= threshold
     topk_prec, topk_base, topk_ret, topk_ret_base, topk_n = topk_per_bar(t_te, y_te, proba, r_te, top_k)
+    # Volatility-only control: same bars, ranked by trailing vol instead of the model
+    _, _, v_ret, _, _ = topk_per_bar(t_te, y_te, v_te, r_te, top_k)
+    # Low-volatility control: the same ranking flipped (least volatile first)
+    _, _, lv_ret, _, _ = topk_per_bar(t_te, y_te, -v_te, r_te, top_k)
+    # Combined: model ranking, restricted to each bar's calmer half
+    c_ret, c_n = topk_calm_half(t_te, proba, v_te, r_te, top_k)
     return {
         'n_train': len(y_tr),
         'n_test': len(y_te),
@@ -197,6 +236,13 @@ def evaluate(searcher, params, threshold, X_tr, y_tr, X_te, y_te, t_te, r_te, to
         f'top{top_k}_live_ret': topk_ret,
         f'top{top_k}_live_ret_base': topk_ret_base,
         f'top{top_k}_live_edge': topk_ret - topk_ret_base,
+        f'vol_top{top_k}_live_ret': v_ret,
+        f'vol_top{top_k}_live_edge': v_ret - topk_ret_base,
+        f'lowvol_top{top_k}_live_ret': lv_ret,
+        f'lowvol_top{top_k}_live_edge': lv_ret - topk_ret_base,
+        f'combo_top{top_k}_live_ret': c_ret,
+        f'combo_top{top_k}_live_edge': c_ret - topk_ret_base,
+        f'combo_top{top_k}_n': c_n,
     }
 
 
@@ -256,9 +302,12 @@ def main():
     label_end = np.concatenate([b[4] for b in built])
     price = np.concatenate([b[5] for b in built])
     live_ret = np.concatenate([b[6] for b in built])
+    logging.info("Computing trailing volatility for the vol-only control...")
+    vol = np.concatenate([trailing_vol(f"{args.data_dir}/{b[0]}.parquet", b[3]) for b in built])
 
     keep = ~np.isnan(live_ret) & (price >= args.min_price)
-    X, y, times, label_end, live_ret = X[keep], y[keep], times[keep], label_end[keep], live_ret[keep]
+    X, y, times, label_end, live_ret, vol = (X[keep], y[keep], times[keep], label_end[keep],
+                                             live_ret[keep], vol[keep])
     t_idx = pd.to_datetime(times, utc=True)
     end_idx = pd.to_datetime(label_end, utc=True)
     logging.info(f"{len(built)} symbols, {len(y):,} samples, base rate {y.mean():.1%}, "
@@ -272,7 +321,7 @@ def main():
         cut = int(len(y) * 0.8)
         logging.info("Fold legacy (symbol-ordered 80/20, same dates in train and test)...")
         r = evaluate(searcher, params, threshold, X[:cut], y[:cut], X[cut:], y[cut:], times[cut:],
-                     live_ret[cut:], args.top_k)
+                     live_ret[cut:], vol[cut:], args.top_k)
         rows.append({'fold': 'legacy_symbol_split', 'test_start': t_idx[cut:].min().date(),
                      'test_end': t_idx[cut:].max().date(), 'purged': 0, **r})
         logging.info(f"  ROC-AUC {r['roc_auc']:.3f}  PR-lift {r['pr_lift']:.2f}x")
@@ -288,13 +337,17 @@ def main():
         logging.info(f"Fold {i}: test {start.date()} – {end.date()}, "
                      f"train {train.sum():,} (purged {(before & ~train).sum():,}), test {test.sum():,}")
         r = evaluate(searcher, params, threshold, X[train], y[train], X[test], y[test], times[test],
-                     live_ret[test], args.top_k)
+                     live_ret[test], vol[test], args.top_k)
         rows.append({'fold': i, 'test_start': start.date(), 'test_end': end.date(),
                      'purged': int((before & ~train).sum()), **r})
         logging.info(f"  ROC-AUC {r['roc_auc']:.3f}  PR-lift {r['pr_lift']:.2f}x  "
                      f"top{args.top_k} {r[f'top{args.top_k}_precision']:.1%} vs base "
                      f"{r[f'top{args.top_k}_base_rate']:.1%}  live ret {r[f'top{args.top_k}_live_ret']*100:+.3f}% "
-                     f"vs {r[f'top{args.top_k}_live_ret_base']*100:+.3f}%")
+                     f"vs {r[f'top{args.top_k}_live_ret_base']*100:+.3f}%  "
+                     f"(edge {r[f'top{args.top_k}_live_edge']*100:+.3f}, "
+                     f"vol-only edge {r[f'vol_top{args.top_k}_live_edge']*100:+.3f}, "
+                     f"low-vol edge {r[f'lowvol_top{args.top_k}_live_edge']*100:+.3f}, "
+                     f"model-in-calm-half edge {r[f'combo_top{args.top_k}_live_edge']*100:+.3f})")
 
     res = pd.DataFrame(rows)
     os.makedirs(RESULTS_DIR, exist_ok=True)
@@ -322,6 +375,17 @@ def main():
         f'top{k}_live_ret_mean': float(wf[f'top{k}_live_ret'].mean()),
         f'top{k}_live_edge_mean': float(wf[f'top{k}_live_edge'].mean()),
         f'top{k}_live_edge_positive_folds': int((wf[f'top{k}_live_edge'] > 0).sum()),
+        f'vol_top{k}_live_edge_mean': float(wf[f'vol_top{k}_live_edge'].mean()),
+        f'vol_top{k}_live_edge_positive_folds': int((wf[f'vol_top{k}_live_edge'] > 0).sum()),
+        f'model_beats_vol_folds': int((wf[f'top{k}_live_edge'] > wf[f'vol_top{k}_live_edge']).sum()),
+        f'lowvol_top{k}_live_edge_mean': float(wf[f'lowvol_top{k}_live_edge'].mean()),
+        f'lowvol_top{k}_live_edge_positive_folds': int((wf[f'lowvol_top{k}_live_edge'] > 0).sum()),
+        f'model_beats_lowvol_folds': int((wf[f'top{k}_live_edge'] > wf[f'lowvol_top{k}_live_edge']).sum()),
+        f'combo_top{k}_live_ret_mean': float(wf[f'combo_top{k}_live_ret'].mean()),
+        f'combo_top{k}_live_edge_mean': float(wf[f'combo_top{k}_live_edge'].mean()),
+        f'combo_top{k}_live_edge_positive_folds': int((wf[f'combo_top{k}_live_edge'] > 0).sum()),
+        f'combo_beats_lowvol_folds': int((wf[f'combo_top{k}_live_edge'] > wf[f'lowvol_top{k}_live_edge']).sum()),
+        f'combo_beats_model_folds': int((wf[f'combo_top{k}_live_edge'] > wf[f'top{k}_live_edge']).sum()),
     }
     if not args.skip_legacy:
         summary['legacy_roc_auc'] = float(res.loc[res['fold'] == 'legacy_symbol_split', 'roc_auc'].iloc[0])
@@ -331,7 +395,7 @@ def main():
     pd.set_option('display.width', 200)
     cols = ['fold', 'test_start', 'test_end', 'n_test', 'base_rate', 'roc_auc', 'pr_lift',
             'precision_at_thresh', f'top{k}_precision', f'top{k}_base_rate',
-            f'top{k}_live_ret', f'top{k}_live_ret_base']
+            f'top{k}_live_ret', f'top{k}_live_ret_base', f'top{k}_live_edge', f'vol_top{k}_live_edge', f'lowvol_top{k}_live_edge', f'combo_top{k}_live_edge']
     print("\n" + res[cols].to_string(index=False, float_format=lambda v: f"{v:.3f}"))
     print(f"\nWalk-forward ROC-AUC: mean {summary['roc_auc_mean']:.3f} "
           f"(min {summary['roc_auc_min']:.3f}, max {summary['roc_auc_max']:.3f}) over {len(wf)} folds")
@@ -342,6 +406,19 @@ def main():
     print(f"Top-{k} live-rules return: mean {summary[f'top{k}_live_ret_mean']*100:+.3f}%/trade, "
           f"edge vs all names {summary[f'top{k}_live_edge_mean']*100:+.3f} pts, "
           f"positive in {summary[f'top{k}_live_edge_positive_folds']}/{len(wf)} folds")
+    print(f"Vol-only control (top-{k} by trailing {VOL_WINDOW}-bar vol): edge "
+          f"{summary[f'vol_top{k}_live_edge_mean']*100:+.3f} pts, positive in "
+          f"{summary[f'vol_top{k}_live_edge_positive_folds']}/{len(wf)} folds; "
+          f"model beats it in {summary['model_beats_vol_folds']}/{len(wf)} folds")
+    print(f"Low-vol control (top-{k} by lowest trailing {VOL_WINDOW}-bar vol): edge "
+          f"{summary[f'lowvol_top{k}_live_edge_mean']*100:+.3f} pts, positive in "
+          f"{summary[f'lowvol_top{k}_live_edge_positive_folds']}/{len(wf)} folds; "
+          f"model beats it in {summary['model_beats_lowvol_folds']}/{len(wf)} folds")
+    print(f"Model within calmer half: mean {summary[f'combo_top{k}_live_ret_mean']*100:+.3f}%/trade, edge "
+          f"{summary[f'combo_top{k}_live_edge_mean']*100:+.3f} pts, positive in "
+          f"{summary[f'combo_top{k}_live_edge_positive_folds']}/{len(wf)} folds; beats low-vol in "
+          f"{summary['combo_beats_lowvol_folds']}/{len(wf)}, beats model in "
+          f"{summary['combo_beats_model_folds']}/{len(wf)} folds")
     print(f"\nSaved: {out_csv}")
 
 

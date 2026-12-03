@@ -38,31 +38,12 @@ from sklearn.metrics import roc_auc_score
 from xgboost import XGBRegressor
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ml.walk_forward import RESULTS_DIR, make_folds, topk_per_bar
+from ml.walk_forward import RESULTS_DIR, make_folds, topk_per_bar, trailing_vol
 from data_collection.bar_filters import regular_hours_only, wants_regular_hours
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 DEFAULT_CACHE = "saved_data/feature_cache/v2_w30_h12_tp0.01_sl0.008_combined"
-VOL_WINDOW = 30
-
-
-def trailing_vol(parquet_path, times_ns):
-    """30-bar realized vol of log close returns at each sample time (NaN if unknown)."""
-    try:
-        df = pd.read_parquet(parquet_path, columns=['close'])
-        if wants_regular_hours(os.path.dirname(parquet_path)):
-            df = regular_hours_only(df)
-    except Exception:
-        return np.full(len(times_ns), np.nan)
-    idx = pd.DatetimeIndex(df.index)
-    idx = idx.tz_localize('UTC') if idx.tz is None else idx.tz_convert('UTC')
-    vol = np.log(df['close'].astype(float)).diff().rolling(VOL_WINDOW).std().values
-    pos = idx.get_indexer(pd.to_datetime(times_ns, utc=True))
-    out = np.full(len(times_ns), np.nan)
-    ok = pos >= 0
-    out[ok] = vol[pos[ok]]
-    return out
 
 
 def per_bar_ic(times, score, ret):
