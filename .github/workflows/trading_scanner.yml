@@ -2,14 +2,18 @@ name: Stock Scanner
 
 on:
   schedule:
-    # Scheduled with ~2h lag buffer to stay within market hours (9:30 AM–4 PM ET)
-    # 14:00 UTC = 10:00 AM EDT / 9:00 AM EST  → fires by 12:00 PM EDT worst case
-    # 17:00 UTC =  1:00 PM EDT / 12:00 PM EST → fires by  3:00 PM EDT worst case
-    - cron: '0 14 * * 1-5'  # morning scan, Mon-Fri
-    - cron: '0 17 * * 1-5'  # afternoon scan, Mon-Fri
+    # GitHub can start scheduled jobs many hours late, so fire every hour and
+    # let scan_gate.py choose: one morning and one afternoon scan (ET).
+    # Minute 17 avoids the busy top of the hour.
+    - cron: '17 * * * 1-5'
 
-  # Allow manual trigger for testing
+  # Manual runs skip the gate; the validator still refuses to trade when closed
   workflow_dispatch:
+
+# Never let two scans overlap
+concurrency:
+  group: stock-scanner
+  cancel-in-progress: false
 
 jobs:
   scan:
@@ -20,27 +24,41 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}  # latest logs, even if this run was queued for hours
+
+      - name: Check whether a scan is due
+        id: gate
+        if: github.event_name == 'schedule'
+        run: python3 scan_gate.py
 
       - name: Set up Python
+        if: github.event_name != 'schedule' || steps.gate.outputs.run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Install dependencies
+        if: github.event_name != 'schedule' || steps.gate.outputs.run == 'true'
         run: |
           pip install poetry
           poetry install
 
       - name: Run paper trade validator
+        id: scan
+        if: github.event_name != 'schedule' || steps.gate.outputs.run == 'true'
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
         run: poetry run python paper_trade_validator.py --confidence 0.45 --sell-confidence 0.3
 
       - name: Commit trade logs
+        # Also after a failed scan: orders may have been placed before the error
+        if: always() && steps.scan.outcome != 'skipped'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add paper_trade_log/
           git diff --staged --quiet || git commit -m "Update trade logs [skip ci]"
+          git pull --rebase
           git push
