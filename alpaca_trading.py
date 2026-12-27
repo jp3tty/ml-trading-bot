@@ -8,6 +8,7 @@ import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import alpaca_trade_api as tradeapi
 from alpaca_trade_api.rest import TimeFrame
@@ -48,6 +49,26 @@ _FUND_NAME_RE = re.compile(
 )
 
 
+_NEW_YORK = ZoneInfo("America/New_York")
+
+
+def regular_session_open(clock, min_minutes_left=15):
+    """True only inside the 9:30-16:00 ET session with time left to fill.
+
+    Uses Alpaca's clock for holidays and early closes. The explicit 9:30-16:00
+    check is a second lock: US exchanges now trade 23 hours a day, and this
+    bot's bracket orders only execute in the regular session.
+    """
+    if not clock.is_open:
+        return False
+    now = pd.Timestamp(clock.timestamp).tz_convert(_NEW_YORK)
+    close = pd.Timestamp(clock.next_close).tz_convert(_NEW_YORK)
+    minutes = now.hour * 60 + now.minute
+    if not (9 * 60 + 30 <= minutes < 16 * 60):
+        return False
+    return close - now >= pd.Timedelta(minutes=min_minutes_left)
+
+
 class AlpacaConnection:
     """REST-only Alpaca client (historical data, account, bracket orders)."""
 
@@ -64,6 +85,19 @@ class AlpacaConnection:
             secret_key=SECRET_KEY,
             base_url=base_url,
         )
+
+    def can_trade_now(self):
+        """True if it's safe to send orders (see regular_session_open)."""
+        return regular_session_open(self.api.get_clock())
+
+    def get_pending_buys(self):
+        """Symbols with a buy order that is still waiting to fill.
+
+        Raises if Alpaca can't be reached: callers must not buy when they
+        can't tell what is already on order.
+        """
+        orders = self.api.list_orders(status="open", limit=500)
+        return {o.symbol for o in orders if o.side == "buy"}
 
     def get_account(self):
         return self.api.get_account()

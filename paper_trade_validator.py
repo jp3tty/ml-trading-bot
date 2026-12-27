@@ -116,6 +116,48 @@ def log_order(symbol, side, qty, entry_price, take_profit, stop_loss, order, con
         csv.DictWriter(f, fieldnames=ORDER_FIELDS).writerow(row)
 
 
+# Order states that won't change again. Anything else may still fill.
+_FINAL_ORDER_STATES = {'filled', 'canceled', 'expired', 'rejected', 'replaced'}
+
+
+def _drop_unfilled_buys(conn, symbols, net_qty, last_buy_order_id):
+    """Return only the symbols whose buy really filled, so an exit can be logged.
+
+    Lowers net_qty to the filled quantity when a buy only partly filled.
+    """
+    filled = set()
+    for symbol in sorted(symbols):
+        order_id = last_buy_order_id.get(symbol)
+        if not order_id:
+            filled.add(symbol)  # old rows without an order ID: nothing to check
+            continue
+        try:
+            order = conn.api.get_order(order_id)
+            status = order.status
+            filled_qty = int(float(order.filled_qty or 0))
+        except Exception as e:
+            logging.warning(f"{symbol}: could not check buy {order_id}, leaving it open: {e}")
+            continue
+
+        if status not in _FINAL_ORDER_STATES:
+            logging.info(f"{symbol}: buy is still waiting to fill (status={status})")
+        elif filled_qty == 0:
+            logging.info(f"{symbol}: buy never filled (status={status}), logging CANCEL")
+            _append_order_row(symbol, 'CANCEL', net_qty[symbol], order_id=order_id)
+        else:
+            net_qty[symbol] = min(net_qty[symbol], filled_qty)
+            filled.add(symbol)
+    return filled
+
+
+def _append_order_row(symbol, side, qty, order_id):
+    row = dict.fromkeys(ORDER_FIELDS, '')
+    row.update(timestamp=datetime.now().isoformat(), symbol=symbol, side=side,
+               qty=qty, order_id=order_id)
+    with open(ORDER_LOG, 'a', newline='') as f:
+        csv.DictWriter(f, fieldnames=ORDER_FIELDS).writerow(row)
+
+
 def sync_bracket_exits(conn, alpaca_held_symbols):
     """Detect and log positions closed by bracket SL/TP since the last run.
 
@@ -130,8 +172,14 @@ def sync_bracket_exits(conn, alpaca_held_symbols):
     Strategy 2 (fallback): paginate list_orders for any symbol not resolved by
     the legs lookup.
 
-    Any symbol still unresolved after both strategies gets a RECONCILE row with
-    an approximate live price so the log stays in sync.
+    First, though, the buy itself is checked. "Not held" can also mean the buy
+    hasn't filled yet:
+      - still waiting to fill -> left alone, checked again next run
+      - ended without filling -> CANCEL row (not a sale: no P&L, no cooldown)
+      - Alpaca can't be asked -> left alone rather than guessed
+
+    Any filled buy still unresolved after both strategies gets a RECONCILE row
+    with an approximate live price so the log stays in sync.
     """
     if not os.path.exists(ORDER_LOG) or os.path.getsize(ORDER_LOG) == 0:
         return
@@ -145,29 +193,37 @@ def sync_bracket_exits(conn, alpaca_held_symbols):
         if r.get('order_id') and r['order_id'] not in ('N/A', '', 'RECONCILE')
     }
 
-    # Net open qty per symbol; track the last BUY timestamp and order ID
+    # Open qty per symbol; track the last BUY timestamp and order ID. The bot
+    # never adds to a held position, so each BUY starts a fresh count, and a
+    # SELL that was logged twice can't push the count below zero.
     net_qty = defaultdict(int)
     last_buy_ts = {}
     last_buy_order_id = {}
     for r in rows:
         try:
-            qty = int(r.get('qty', 0) or 0)
+            qty = int(float(r.get('qty', 0) or 0))
         except ValueError:
             continue
         if r['side'] == 'BUY':
-            net_qty[r['symbol']] += qty
+            net_qty[r['symbol']] = qty
             last_buy_ts[r['symbol']] = r['timestamp'][:19]
             oid = r.get('order_id', '')
             if oid and oid not in ('N/A', '', 'RECONCILE'):
                 last_buy_order_id[r['symbol']] = oid
-        elif r['side'] == 'SELL':
-            net_qty[r['symbol']] -= qty
+            else:
+                last_buy_order_id.pop(r['symbol'], None)
+        elif r['side'] in ('SELL', 'CANCEL'):
+            net_qty[r['symbol']] = max(0, net_qty[r['symbol']] - qty)
 
     log_open = {sym for sym, qty in net_qty.items() if qty > 0}
     bracket_closed = log_open - alpaca_held_symbols
 
     if not bracket_closed:
         logging.info("sync_bracket_exits: log is in sync with Alpaca — no unrecorded exits")
+        return
+
+    bracket_closed = _drop_unfilled_buys(conn, bracket_closed, net_qty, last_buy_order_id)
+    if not bracket_closed:
         return
 
     logging.info(
@@ -417,6 +473,11 @@ def print_report():
                     f"x{row['qty']} @ ${row['entry_price']}  "
                     f"TP=${row['take_profit']}  SL=${row['stop_loss']}"
                 )
+            elif side == 'CANCEL':
+                print(
+                    f"    {row['timestamp'][:16]}  CANCEL {row['symbol']}  "
+                    f"x{row['qty']} (buy never filled)"
+                )
             else:
                 print(
                     f"    {row['timestamp'][:16]}  SELL {row['symbol']}  "
@@ -429,11 +490,16 @@ def run_scan(symbols=None, min_confidence=0.6, min_sell_confidence=0.3, dry_run=
     ensure_log_files()
 
     conn   = AlpacaConnection(paper=True)
-    trader = MLTrader(paper=True)
 
-    clock = conn.api.get_clock()
-    if not clock.is_open:
-        logging.warning("Market is closed — running in signal-preview mode anyway.")
+    # Bracket orders only execute 9:30-16:00 ET, so outside those hours a real
+    # run stops here. --dry-run still works at any time.
+    if not dry_run and not conn.can_trade_now():
+        logging.warning(
+            "Outside regular market hours (or about to close): no scan, no orders."
+        )
+        return
+
+    trader = MLTrader(paper=True)
 
     # Load detectors
     buy_predictor  = trader.buy_detector
@@ -612,15 +678,22 @@ def run_scan(symbols=None, min_confidence=0.6, min_sell_confidence=0.3, dry_run=
             )
         )
 
+    # A buy that hasn't filled yet isn't in held, but it's still ours: don't
+    # order it twice, and count it toward the position limit.
+    pending = conn.get_pending_buys() - set(held)
+    if pending:
+        logging.info(f"Buys still waiting to fill: {sorted(pending)}")
+
     buy_candidates  = [
         s for s in symbols
         if s not in held and s not in today_buys and s not in cooldown
+        and s not in pending
     ]
     sym_set         = set(symbols)
     n_held          = len(sym_set & set(held))
     n_unsettled     = len(sym_set & unsettled)
     n_cooled        = len(sym_set & set(cooldown))
-    open_slots      = max(0, MAX_POSITIONS - len(held))
+    open_slots      = max(0, MAX_POSITIONS - len(held) - len(pending))
     logging.info(
         f"--- BUY pass: {len(buy_candidates)} candidates "
         f"({len(symbols) - len(buy_candidates)} skipped — {n_held} held, "

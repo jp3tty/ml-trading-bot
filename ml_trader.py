@@ -207,24 +207,22 @@ class MLTrader:
             return True  # Assume position exists to be safe
 
     def _get_position_entry_time(self, symbol):
-        """Return the timestamp of the oldest currently-open BUY for this symbol.
+        """Return the timestamp of the most recent BUY for this symbol.
 
-        Alpaca's position object has no entry timestamp, so this replays our
-        own order log: each SELL closes the oldest unmatched BUY (FIFO),
-        matching how close_position() closes the whole position at once.
+        Alpaca's position object has no entry timestamp, so this reads our own
+        order log. The bot never adds to a position it already holds, so the
+        latest BUY is the entry. (Matching BUYs to SELLs in order broke when a
+        SELL was missing or logged twice: on 2026-12-24 SPCX was force-closed
+        a day after entry because an older BUY still looked open.)
         """
         if not os.path.isfile(ORDER_LOG):
             return None
-        open_buys = []
+        latest = None
         with open(ORDER_LOG, newline='') as f:
             for row in csv.DictReader(f):
-                if row['symbol'] != symbol:
-                    continue
-                if row['side'] == 'BUY':
-                    open_buys.append(row['timestamp'])
-                elif row['side'] == 'SELL' and open_buys:
-                    open_buys.pop(0)
-        return datetime.fromisoformat(open_buys[0]) if open_buys else None
+                if row['symbol'] == symbol and row['side'] == 'BUY':
+                    latest = row['timestamp']
+        return datetime.fromisoformat(latest) if latest else None
 
     def _symbols_in_cooldown(self, cooldown_days=REENTRY_COOLDOWN_DAYS):
         """Return {symbol: last_exit_datetime} for symbols exited within the
@@ -325,9 +323,8 @@ class MLTrader:
         logging.info(f"Mode: {mode}")
         logging.info("=" * 50)
 
-        clock = self.conn.api.get_clock()
-        if not clock.is_open:
-            logging.warning("Market is closed. Exiting.")
+        if not dry_run and not self.conn.can_trade_now():
+            logging.warning("Outside regular market hours (or about to close). Exiting.")
             return []
 
         # Fetch held positions once — used by both passes
@@ -441,11 +438,18 @@ class MLTrader:
                 )
             )
 
+        # A buy that hasn't filled yet isn't in held, but it's still ours: don't
+        # order it twice, and count it toward the position limit.
+        pending = self.conn.get_pending_buys() - set(held)
+        if pending:
+            logging.info(f"Buys still waiting to fill: {sorted(pending)}")
+
         buy_candidates = [
-            s for s in symbols if s not in held and s not in cooldown
+            s for s in symbols
+            if s not in held and s not in cooldown and s not in pending
         ]
         sym_set    = set(symbols)
-        open_slots = max(0, MAX_POSITIONS - len(held))
+        open_slots = max(0, MAX_POSITIONS - len(held) - len(pending))
         logging.info(
             f"--- BUY pass: {len(buy_candidates)} candidates "
             f"({len(symbols) - len(buy_candidates)} skipped — "
