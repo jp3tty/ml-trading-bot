@@ -343,13 +343,16 @@ A live dashboard at `dashboard/app.py` provides real-time visibility into paper 
 | Section | Content |
 |---------|---------|
 | **Account Summary** | Portfolio value, buying power, day P&L |
+| **Model Behavior** | Buy scores, hit rate by confidence, one scan ranked, SELL model decisions |
 | **Active Positions** | Open positions with entry price, current price, unrealized P&L, RSI and momentum at entry |
-| **Trade History** | Entry/exit date, entry/exit price, realized P&L, exit type (Take Profit / Stop Loss / SELL Signal) |
+| **Trade History** | Entry/exit date, entry/exit price, realized P&L, exit type (Take Profit / Stop Loss / Bot Sell) |
 | **Signal Log** | Full history of every ticker scored per run |
 
 Deployed on **Streamlit Community Cloud**, connected directly to this repository. No separate data pipeline — the dashboard reads `orders.csv` and `signals.csv` from the repo, which are kept current by the GitHub Actions commit step.
 
-**Exit type classification** (`dashboard/app.py`): each closed trade's exit is classified from the Alpaca order class of the fill that closed it. `place_bracket_order()` places entries with `order_class='bracket'` (TP + SL) or `'oto'` (SL only) — never `'oco'`. A fill reporting one of those classes is always a bracket leg, disambiguated as Stop Loss vs. Take Profit by whether the fill price sits within 1% of the logged stop-loss (otherwise Take Profit, the only other leg a bracket order can produce). Any other fill — the plain market order `close_position()` submits — is a real ML SELL Signal, MIN_SELL_PNL_PCT-gated exit, or MAX_HOLD force-close. (Fixed 2026-08-11: the classifier previously checked for `order_class == 'oco'`, a value this bot never produces, so every bracket-leg fill fell through to "SELL Signal" regardless of what actually closed the position.)
+**Exit type classification** (`dashboard/metrics.py`): each exit is named from the type of the sell order that filled. A stop order is the bracket's Stop Loss, a limit order is its Take Profit, and a market order is the bot's own exit through `close_position()` (ML SELL signal or MAX_HOLD force-close), shown as Bot Sell. Buys and sells are paired per symbol, oldest shares first, by quantity.
+
+**Model Behavior tab** (`dashboard/model_behavior.py`): covers scores since the last BUY threshold change, which marks the current model. A score is a hit if the price rises 1.0% before falling 0.8% within 12 four-hour IEX bars, starting from the first bar to open after the scan. If the BUY model's label changes, update `TARGET_*` in `dashboard/metrics.py`.
 
 ### Trade Logging
 

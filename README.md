@@ -87,6 +87,8 @@ ml-trading-bot/
 ├── techAnalysis.py                      # RSI, momentum, candlestick patterns
 ├── dashboard/
 │   ├── app.py                           # Streamlit monitoring dashboard
+│   ├── model_behavior.py                # Model Behavior tab
+│   ├── metrics.py                       # Trade matching and score outcomes (tested)
 │   └── requirements.txt                 # Streamlit Cloud dependencies
 ├── .streamlit/
 │   └── secrets.toml.example             # Credential setup template
@@ -360,8 +362,9 @@ A Streamlit dashboard at `dashboard/app.py` provides live visibility into paper 
 | Section | Content |
 |---------|---------|
 | Account Summary | Portfolio value, buying power, day P&L |
+| Model Behavior | Every buy score, hit rate by confidence, one scan ranked, and SELL model decisions, for the current BUY model |
 | Active Positions | Open positions with entry price, current price, unrealized P&L, RSI and momentum at entry |
-| Trade History | Entry/exit date, entry/exit price, P&L, exit type (Take Profit / Stop Loss / SELL Signal), entry indicators |
+| Trade History | Entry/exit date, entry/exit price, P&L, exit type (Take Profit / Stop Loss / Bot Sell), entry indicators |
 | Signal Log | Full history of all tickers scored per run |
 
 After each run, the GitHub Actions workflow automatically commits updated `orders.csv` and `signals.csv` back to the repo so the dashboard always reflects the latest data.

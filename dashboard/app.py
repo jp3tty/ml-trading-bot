@@ -1,12 +1,19 @@
 import os
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from alpaca.data.enums import Adjustment, DataFeed
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.requests import StockBarsRequest
+from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import GetOrdersRequest
 from alpaca.trading.enums import QueryOrderStatus
+
+import metrics
+import model_behavior
 
 st.set_page_config(page_title="ML Trading Dashboard", layout="wide", page_icon="📈")
 st.title("ML Trading Dashboard")
@@ -48,12 +55,16 @@ st.markdown("""
 
 # ── Alpaca connection ──────────────────────────────────────────────────────────
 
-def get_client():
+def get_keys():
     key    = st.secrets.get("ALPACA_API_KEY")    or os.getenv("ALPACA_API_KEY")
     secret = st.secrets.get("ALPACA_SECRET_KEY") or os.getenv("ALPACA_SECRET_KEY")
     if not key or not secret:
         st.error("Alpaca credentials not found. Add ALPACA_API_KEY and ALPACA_SECRET_KEY to Streamlit Secrets.")
         st.stop()
+    return key, secret
+
+def get_client():
+    key, secret = get_keys()
     return TradingClient(api_key=key, secret_key=secret, paper=True)
 
 
@@ -81,14 +92,21 @@ def fetch_positions():
             'unrealized_pl': float(p.unrealized_pl),
             'pl_pct':        float(p.unrealized_plpc) * 100,
         })
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=['symbol', 'qty', 'entry_price', 'current_price', 'unrealized_pl', 'pl_pct'])
 
 @st.cache_data(ttl=300)
 def fetch_filled_orders():
-    request = GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500)
-    orders = get_client().get_orders(filter=request)
+    # Alpaca returns at most 500 orders per call, newest first: page back to the start
+    client, orders, until = get_client(), {}, None
+    while True:
+        page = client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500, until=until))
+        new = [o for o in page if o.id not in orders]
+        orders.update((o.id, o) for o in new)
+        if len(page) < 500 or not new:
+            break
+        until = min(o.submitted_at for o in page)
     rows = []
-    for o in orders:
+    for o in orders.values():
         if o.filled_avg_price is None:
             continue
         rows.append({
@@ -97,8 +115,8 @@ def fetch_filled_orders():
             'side':       o.side.value,
             'qty':        float(o.filled_qty or 0),
             'fill_price': float(o.filled_avg_price),
-            'filled_at':  pd.to_datetime(o.filled_at, utc=True),
-            'order_type': str(o.order_class or o.type),
+            'filled_at':  pd.to_datetime(o.filled_at or o.submitted_at, utc=True),
+            'order_type': o.type.value if o.type else '',
         })
     return pd.DataFrame(rows) if rows else pd.DataFrame()
 
@@ -114,7 +132,32 @@ def load_signals_log():
     path = "paper_trade_log/signals.csv"
     if not os.path.exists(path) or os.path.getsize(path) == 0:
         return pd.DataFrame()
-    return pd.read_csv(path, parse_dates=['timestamp'])
+    df = pd.read_csv(path, parse_dates=['timestamp'])
+    df['timestamp'] = df['timestamp'].dt.tz_localize('UTC')  # GitHub Actions logs in UTC
+    return df
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_bars(symbols, start):
+    """4-hour bars per symbol from the feed the BUY model uses, and the symbols without any."""
+    key, secret = get_keys()
+    client = StockHistoricalDataClient(key, secret)
+    bars = {}
+    for i in range(0, len(symbols), 50):
+        request = StockBarsRequest(
+            symbol_or_symbols=list(symbols[i:i + 50]),
+            timeframe=TimeFrame(4, TimeFrameUnit.Hour),
+            start=datetime.combine(start, time(), timezone.utc),
+            adjustment=Adjustment.ALL,
+            feed=DataFeed.IEX,
+        )
+        try:
+            df = client.get_stock_bars(request).df
+        except Exception as e:
+            print(f"Could not load bars for {symbols[i:i + 50]}: {e}")
+            continue
+        if not df.empty:
+            bars.update((s, g.droplevel('symbol').sort_index()) for s, g in df.groupby(level='symbol'))
+    return bars, [s for s in symbols if s not in bars]
 
 
 # ── Load data ──────────────────────────────────────────────────────────────────
@@ -124,19 +167,17 @@ orders_log = load_orders_log()
 filled     = fetch_filled_orders()
 signals    = load_signals_log()
 
-all_symbols = sorted(set(positions['symbol']) if not positions.empty else set()
-                      | (set(filled['symbol']) if not filled.empty else set())
-                      | (set(signals['symbol']) if not signals.empty else set()))
+all_symbols = sorted(set().union(*(df['symbol'] for df in (positions, filled, signals) if not df.empty)))
 
 all_dates = pd.concat([
-    filled['filled_at'].dt.tz_localize(None) if not filled.empty else pd.Series(dtype='datetime64[ns]'),
-    signals['timestamp'] if not signals.empty else pd.Series(dtype='datetime64[ns]'),
-])
+    df[col].dt.tz_convert(metrics.LOCAL_TZ)
+    for df, col in ((filled, 'filled_at'), (signals, 'timestamp')) if not df.empty
+] or [pd.Series(dtype=f'datetime64[ns, {metrics.LOCAL_TZ}]')])
 if not all_dates.empty:
     min_date = all_dates.min().date()
     max_date = all_dates.max().date()
 else:
-    max_date = pd.Timestamp.utcnow().date()
+    max_date = pd.Timestamp.now(tz=metrics.LOCAL_TZ).date()
     min_date = max_date - timedelta(days=30)
 
 
@@ -152,7 +193,7 @@ with st.sidebar:
     symbol_filter = st.multiselect("Symbols", options=all_symbols, default=[],
                                     help="Leave empty to show all symbols.")
 
-    date_range = st.date_input("Date range (history & signals)",
+    date_range = st.date_input("Date range (model, history & signals)",
                                 value=(min_date, max_date),
                                 min_value=min_date, max_value=max_date)
     if isinstance(date_range, tuple) and len(date_range) == 2:
@@ -161,17 +202,15 @@ with st.sidebar:
         range_start, range_end = min_date, max_date
 
     st.divider()
-    st.caption("Paper Trading · Data refreshes every 60s (account/positions) or 5 min (orders/signals)")
+    st.caption("Paper Trading · Data refreshes every 60s (account/positions) or 5 min (orders/signals). Times are Pacific.")
 
 
 def in_symbols(df, col='symbol'):
     return df if not symbol_filter else df[df[col].isin(symbol_filter)]
 
 def in_date_range(df, col):
-    ts = pd.to_datetime(df[col])
-    if ts.dt.tz is not None:
-        ts = ts.dt.tz_localize(None)
-    return df[(ts.dt.date >= range_start) & (ts.dt.date <= range_end)]
+    days = df[col].dt.tz_convert(metrics.LOCAL_TZ).dt.date
+    return df[(days >= range_start) & (days <= range_end)]
 
 
 # ── Account Summary ────────────────────────────────────────────────────────────
@@ -192,9 +231,20 @@ except Exception as e:
 st.divider()
 
 
-tab_history, tab_positions, tab_signals = st.tabs(
-    ["📜 Trade History", "📊 Active Positions", "🔔 Recent Signals"]
+tab_model, tab_history, tab_positions, tab_signals = st.tabs(
+    ["🧠 Model Behavior", "📜 Trade History", "📊 Active Positions", "🔔 Recent Signals"]
 )
+
+
+# ── Model Behavior ─────────────────────────────────────────────────────────────
+
+with tab_model:
+    if signals.empty:
+        st.info("No signals logged yet.")
+    else:
+        model_signals = metrics.current_model_signals(signals)
+        st.caption(f"Current buy model, live since {model_signals['timestamp'].min():%b %d, %Y}.")
+        model_behavior.render(in_date_range(in_symbols(model_signals), 'timestamp'), fetch_bars)
 
 
 # ── Active Positions ───────────────────────────────────────────────────────────
@@ -205,11 +255,12 @@ with tab_positions:
     if not view.empty:
         display = view.copy()
 
-        if not orders_log.empty and 'rsi' in orders_log.columns:
-            buys = orders_log[orders_log['side'] == 'BUY']
-            latest_buys = buys.sort_values('timestamp').groupby('symbol').last().reset_index()
-            indicator_map = latest_buys.set_index('symbol')[['rsi', 'momentum', 'confidence']]
-            display = display.join(indicator_map, on='symbol')
+        # RSI, momentum and confidence logged with the buy that opened each position
+        if not orders_log.empty and not filled.empty:
+            last_buy = filled[filled['side'] == 'buy'].sort_values('filled_at').groupby('symbol')['order_id'].last()
+            logged = orders_log[orders_log['side'] == 'BUY'].drop_duplicates('order_id').set_index('order_id')
+            for col in ('rsi', 'momentum', 'confidence'):
+                display[col] = display['symbol'].map(last_buy).map(logged[col])
 
         display['entry_price']   = display['entry_price'].map('${:.2f}'.format)
         display['current_price'] = display['current_price'].map('${:.2f}'.format)
@@ -225,110 +276,57 @@ with tab_positions:
 # ── Trade History ──────────────────────────────────────────────────────────────
 
 with tab_history:
-    filled_view = in_symbols(filled) if not filled.empty else filled
-    filled_view = in_date_range(filled_view, 'filled_at') if not filled_view.empty else filled_view
+    trades = metrics.match_trades(filled) if not filled.empty else pd.DataFrame()
+    if not trades.empty:
+        trades = in_symbols(trades)
+        # Closed trades count on the day they closed, open ones on the day they were bought
+        trades = trades.assign(last_at=trades['exit_at'].fillna(trades['entry_at']))
+        trades = in_date_range(trades, 'last_at')
 
-    if not filled_view.empty:
-        buys  = filled_view[filled_view['side'] == 'buy'].sort_values('filled_at').reset_index(drop=True)
-        sells = filled_view[filled_view['side'] == 'sell'].sort_values('filled_at').reset_index(drop=True)
+    if not trades.empty:
+        closed = trades[trades['exit_at'].notna()].sort_values('exit_at')
+        if len(closed) >= 2:
+            curve = pd.DataFrame({
+                'Exit Date': closed['exit_at'].dt.tz_convert(metrics.LOCAL_TZ).dt.tz_localize(None),
+                'Cumulative P&L ($)': closed['pl'].cumsum(),
+            })
+            fig = px.line(curve, x='Exit Date', y='Cumulative P&L ($)',
+                          title='Cumulative P&L — Closed Trades', height=380)
+            fig.add_hline(y=0, line_dash='dash', line_color='gray')
+            st.plotly_chart(fig, use_container_width=True)
 
-        rows = []
-        for _, buy in buys.iterrows():
-            entry_price = buy['fill_price']
-
-            ind = {}
-            if not orders_log.empty:
-                match = orders_log[
-                    (orders_log['symbol'] == buy['symbol']) &
-                    (orders_log['side'] == 'BUY')
-                ]
-                if not match.empty:
-                    last = match.sort_values('timestamp').iloc[-1]
-                    ind['confidence']  = round(float(last.get('confidence') or 0), 3)
-                    ind['rsi']         = round(float(last['rsi']), 1) if 'rsi' in last.index and pd.notna(last['rsi']) else '—'
-                    ind['momentum %']  = round(float(last['momentum']), 4) if 'momentum' in last.index and pd.notna(last['momentum']) else '—'
-                    ind['stop_loss']   = float(last.get('stop_loss') or 0)
-
-            after = sells[
-                (sells['symbol'] == buy['symbol']) &
-                (sells['filled_at'] > buy['filled_at'])
-            ]
-
-            if not after.empty:
-                sell       = after.iloc[0]
-                exit_price = sell['fill_price']
-                pl_pct     = (exit_price - entry_price) / entry_price * 100
-                pl_abs     = (exit_price - entry_price) * buy['qty']
-
-                sl = ind.get('stop_loss', 0)
-                if sell.get('order_type') in ('bracket', 'oto'):
-                    # place_bracket_order() sets order_class to 'bracket' (TP+SL) or
-                    # 'oto' (SL only) — never 'oco'. A fill with this class is always
-                    # one of the two bracket legs, so distinguish by price proximity
-                    # to the logged stop-loss and default to Take Profit otherwise.
-                    if sl and abs(exit_price - sl) / sl < 0.01:
-                        exit_via = '🛑 Stop Loss'
-                    else:
-                        exit_via = '✅ Take Profit'
-                else:
-                    exit_via = '🤖 SELL Signal'
-
-                rows.append({
-                    'Symbol':         buy['symbol'],
-                    'Entry Date':     buy['filled_at'].strftime('%Y-%m-%d %H:%M'),
-                    'Exit Date':      sell['filled_at'].strftime('%Y-%m-%d %H:%M'),
-                    'Entry Price':    f"${entry_price:.2f}",
-                    'Exit Price':     f"${exit_price:.2f}",
-                    'Price Diff':     f"${exit_price - entry_price:+.2f}",
-                    'P&L':            f"${pl_abs:+.2f}",
-                    'P&L %':          f"{pl_pct:+.1f}%",
-                    'Exit Via':       exit_via,
-                    'Confidence':     ind.get('confidence', '—'),
-                    'RSI at Entry':   ind.get('rsi', '—'),
-                    'Mom % at Entry': ind.get('momentum %', '—'),
-                })
-            else:
-                rows.append({
-                    'Symbol':         buy['symbol'],
-                    'Entry Date':     buy['filled_at'].strftime('%Y-%m-%d %H:%M'),
-                    'Exit Date':      '—',
-                    'Entry Price':    f"${entry_price:.2f}",
-                    'Exit Price':     '—',
-                    'Price Diff':     '—',
-                    'P&L':            '—',
-                    'P&L %':          '—',
-                    'Exit Via':       '⏳ Open',
-                    'Confidence':     ind.get('confidence', '—'),
-                    'RSI at Entry':   ind.get('rsi', '—'),
-                    'Mom % at Entry': ind.get('momentum %', '—'),
-                })
-
-        if rows:
-            history_df = pd.DataFrame(rows).sort_values('Entry Date', ascending=False)
-
-            closed = history_df[~history_df['P&L %'].isin(['—', '⏳ Open'])].copy()
-            if len(closed) >= 2:
-                closed['pl_val'] = (
-                    closed['P&L %']
-                    .str.replace('%', '', regex=False)
-                    .str.replace('+', '', regex=False)
-                    .astype(float)
-                )
-                closed = closed.sort_values('Exit Date')
-                closed['Cumulative P&L %'] = closed['pl_val'].cumsum()
-                fig = px.line(
-                    closed, x='Exit Date', y='Cumulative P&L %',
-                    markers=True, title='Cumulative P&L % — Closed Trades',
-                    height=380,
-                )
-                fig.add_hline(y=0, line_dash='dash', line_color='gray')
-                st.plotly_chart(fig, use_container_width=True)
-
-            st.dataframe(history_df, use_container_width=True, hide_index=True)
+        # Order IDs tie each trade to the row the bot logged when it placed that buy
+        if orders_log.empty:
+            logged = pd.DataFrame(columns=['confidence', 'rsi', 'momentum'])
         else:
-            st.info("No filled orders yet.")
+            logged = orders_log[orders_log['side'] == 'BUY'].drop_duplicates('order_id').set_index('order_id')
+
+        def show(values, fmt):
+            return ['—' if pd.isna(v) else fmt.format(v) for v in values]
+
+        def when(ts):
+            return ['—' if pd.isna(t) else t.strftime('%Y-%m-%d %H:%M')
+                    for t in ts.dt.tz_convert(metrics.LOCAL_TZ)]
+
+        trades = trades.sort_values('entry_at', ascending=False)
+        ids = trades['buy_order_id']
+        st.dataframe(pd.DataFrame({
+            'Symbol':         trades['symbol'].values,
+            'Qty':            trades['qty'].values,
+            'Entry Date':     when(trades['entry_at']),
+            'Exit Date':      when(trades['exit_at']),
+            'Entry Price':    show(trades['entry_price'], '${:.2f}'),
+            'Exit Price':     show(trades['exit_price'], '${:.2f}'),
+            'Price Diff':     show(trades['exit_price'] - trades['entry_price'], '${:+.2f}'),
+            'P&L':            show(trades['pl'], '${:+.2f}'),
+            'P&L %':          show(trades['pl_pct'], '{:+.1f}%'),
+            'Exit Via':       trades['exit_via'].values,
+            'Confidence':     show(ids.map(logged['confidence']), '{:.3f}'),
+            'RSI at Entry':   show(ids.map(logged['rsi']), '{:.1f}'),
+            'Mom % at Entry': show(ids.map(logged['momentum']), '{:.4f}'),
+        }), use_container_width=True, hide_index=True)
     else:
-        st.info("No trade history in the selected filters. First live run is Monday 9:30 AM ET.")
+        st.info("No trade history in the selected filters.")
 
 
 # ── Signal Log ─────────────────────────────────────────────────────────────────
@@ -339,6 +337,7 @@ with tab_signals:
 
     if not signals_view.empty:
         recent = signals_view.sort_values('timestamp', ascending=False).head(200)
+        recent = recent.assign(timestamp=recent['timestamp'].dt.tz_convert(metrics.LOCAL_TZ).dt.tz_localize(None))
         st.dataframe(recent, use_container_width=True, hide_index=True)
     else:
         st.info("No signals logged for the selected filters.")
