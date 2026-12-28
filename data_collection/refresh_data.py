@@ -66,11 +66,23 @@ def pick_feed(api, requested):
         return 'iex'
 
 
-def stock_universe(api, src_dir):
-    """Tickers from the existing 4h folder minus funds. Returns (keep, funds, inactive)."""
+def known_funds(manifest_path):
+    """Funds excluded by an earlier refresh; empty if there is no manifest."""
+    if not os.path.exists(manifest_path):
+        return set()
+    with open(manifest_path) as f:
+        return set(json.load(f)['funds_excluded'])
+
+
+def stock_universe(api, src_dir, known=frozenset()):
+    """Tickers from the existing 4h folder minus funds. Returns (keep, funds, inactive).
+
+    `known` funds stay excluded even after they close: a closed fund leaves
+    Alpaca's active list, so the name filter can no longer recognize it.
+    """
     symbols = sorted(f[:-8] for f in os.listdir(src_dir) if f.endswith('.parquet'))
     names = {a.symbol: a.name or '' for a in api.list_assets(status='active', asset_class='us_equity')}
-    funds = [s for s in symbols if _FUND_NAME_RE.search(names.get(s, ''))]
+    funds = [s for s in symbols if s in known or _FUND_NAME_RE.search(names.get(s, ''))]
     inactive = [s for s in symbols if s not in names]   # delisted/renamed: name unknown, kept and tried
     fund_set = set(funds)
     return [s for s in symbols if s not in fund_set], funds, inactive
@@ -125,6 +137,8 @@ def main():
     ap.add_argument('--src-dir', default='saved_data/historical_4h', help='Ticker list comes from here')
     ap.add_argument('--out-dir', default='saved_data/historical_4h_2026')
     ap.add_argument('--context-dir', default='saved_data/market_context')
+    ap.add_argument('--known-funds', default='saved_data/historical_4h_2026/_manifest.json',
+                    help='Manifest of an earlier refresh; its excluded funds stay excluded')
     ap.add_argument('--feed', choices=['auto', 'sip', 'iex'], default='auto')
     ap.add_argument('--batch-size', type=int, default=100)
     ap.add_argument('--dry-run', action='store_true', help='Feed check and symbol list only')
@@ -134,7 +148,7 @@ def main():
     api = AlpacaConnection(paper=True).api
 
     feed = pick_feed(api, args.feed)
-    stocks, funds, inactive = stock_universe(api, args.src_dir)
+    stocks, funds, inactive = stock_universe(api, args.src_dir, known_funds(args.known_funds))
     logging.info(f"{len(stocks)} stocks to fetch; {len(funds)} funds excluded; "
                  f"{len(inactive)} not in Alpaca's active list (tried anyway)")
     logging.info(f"Funds excluded: {' '.join(funds)}")
