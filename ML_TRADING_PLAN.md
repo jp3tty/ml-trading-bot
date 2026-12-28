@@ -698,6 +698,8 @@ Losses trace to entry quality, not exits (see 2026-09-01 backtest), so Phase 7 t
   - [ ] Volatility control for any candidate: compare its return edge against a volatility-only ranking, which has a negative edge (−0.30 pts).
 - [x] **Step 4 — Refresh data (2026-11-23).** `data_collection/refresh_data.py`: SIP feed, 2022-01-03 → 2026-11-23, 1,079 stocks (233 funds excluded with the live watchlist's `_FUND_NAME_RE`) in `saved_data/historical_4h_2026/`, plus SPY, QQQ, IWM, DIA, 11 sector SPDRs and VIXY (4h + daily) in `saved_data/market_context/`. Regular-hours filter applied on load. New baseline: top-5 return edge +0.076 pts, 12/15 full folds. See "Phase 7 progress".
 - [ ] **Step 5 — Market-context features, added in groups and ablated under walk-forward**: (a) SPY trend/volatility, (b) relative strength vs SPY and sector, (c) relative volume, gap, time of day. Hyperparameters fixed at champion values — no full grid. *Baseline to beat (2026-11-24): top-5 return edge +0.076 pts, 12/15 full folds, on `historical_4h_2026`.* *Bar raised (2026-12-02): also beat the low-volatility rule — top-5 by lowest trailing 30-bar vol, edge +0.153 pts, 12/15 full folds (see "Volatility controls"). First feature group: trailing vol and per-bar vol rank.*
+  - *Reference updated (2026-12-28), data to 2026-12-24, funds excluded: model +0.081 pts (12/15 full folds), low-vol rule +0.141 (13/15). See "Step 5 — refreshed baseline and first features".*
+  - [x] **Per-bar vol rank and vol vs. median — rejected (2026-12-28).** +0.069 pts, below the reference and below a random-noise placebo (+0.117).
 - [x] **Step 6 — Cheap regime-filter test on live trades (2026-10-12).** Rejected — no filter helped. See "Phase 7 progress".
 - [ ] **Step 7 — Decide against criteria set in advance**: deploy only if the walk-forward **top-5 return edge is positive in most folds and large enough to matter** (target ≥ +0.10 pts/trade), with simulated live-rules P&L positive in most folds. ROC-AUC is secondary: step 3 showed it can rise with no return edge (revised 2026-10-28; was "ROC-AUC ≥ 0.62"). Otherwise consider a rules-based entry instead of more ML tuning.
 - [ ] Ensemble multiple models (deferred until a single model clears step 7)
@@ -1001,6 +1003,29 @@ Open items before anything trained on this data goes live: (1) live bars come fr
 | Model within calmer half | +0.094 pts | +0.084 | +0.112 | 13/15 |
 
 Findings: under the live bracket the most volatile names are the worst picks, so the model's edge is not a volatility tilt (it beats vol-only in 16/16 folds). But simply buying the calmest names beats the model on average (model wins only 5/16 folds, all from 2025-08 on), and restricting the model to the calmer half lands in between — steadier, but below the low-vol rule. The two signals trade places over time (low-vol dominant 2023–25, the model recently; only five recent folds, so not established), which a fixed filter can't capture. Simulation still assumes stops fill at −2% exactly; calm names gap less, so live would likely favour low-vol further. **Consequences for Step 5:** changes must beat the low-vol rule (+0.153), not only +0.076; the first feature group is trailing volatility and per-bar volatility rank, so the model can learn how much weight calmness deserves; market-context features then target *when* calm names vs the model's picks work. Results: `models/walk_forward_results/walk_forward_20261202_131700.*` (vol-only), `_140538.*` (+ low-vol), `_152842.*` (+ calmer half).
+
+**Step 5 — refreshed baseline and first features (2026-12-28).** Data re-downloaded through 2026-12-24 into `saved_data/historical_4h_202612/` (1,079 stocks) and `saved_data/market_context_202612/`; `regular_hours_only()` drops the overnight bars that began 2026-12-06. The "stocks" still held 57 funds and 2 preferreds/notes that the name filter misses (e.g. AGGY, VBF, EMLP), about 60% of the low-vol rule's picks. They are listed in `data_collection/non_stocks.py`, and `walk_forward.py --exclude-funds` drops them after sampling (300 → 287 symbols).
+
+`walk_forward.py --features vol-rank` adds two columns: each name's trailing-vol percentile on the bar, and log(vol / bar median). The stock's own 30-bar volatility was already a feature. `--features noise` adds two random columns instead, as a placebo.
+
+| 15 full folds, top-5 edge | Mean | Folds 0–9 | Folds 10–14 | Positive folds |
+|---|---|---|---|---|
+| Model, funds included | +0.099 pts | +0.095 | +0.107 | 13/15 |
+| **Model, funds excluded (reference)** | **+0.081 pts** | +0.072 | +0.101 | 12/15 |
+| + vol rank | +0.069 pts | +0.068 | +0.070 | 15/15 |
+| + noise (placebo) | +0.117 pts | +0.109 | +0.133 | 15/15 |
+| Low-vol rule, funds excluded | +0.141 pts | +0.162 | +0.100 | 13/15 |
+
+Findings: vol rank adds nothing measurable (−0.013 vs reference, std error 0.026). Random columns "gained" +0.036 (std error 0.025), so **a single run can't tell a gain of a few hundredths of a point from luck**, and earlier comparisons of that size (e.g. +0.076 → +0.099 after the refresh) shouldn't be read as progress. Every version still beats the average name; none beats the low-vol rule. Results: `models/walk_forward_results/walk_forward_20261227_233520.*` (funds included), `walk_forward_20261228_000629.*` (reference), `_091456.*` (vol rank), `_093158.*` (noise).
+
+**Steadier yardstick (2026-12-28).** `walk_forward.py --ensemble 5` trains five models per fold (different seeds, random 80% of rows and columns per tree). Two ways to read it, over 15 full folds:
+
+| | Reference | + noise (placebo) | Gap |
+|---|---|---|---|
+| Top-5 edge of the averaged scores | +0.073 pts | +0.094 pts | +0.022 |
+| **Average of the five models' own edges** | **+0.076 pts** | **+0.075 pts** | **−0.001** |
+
+Picking from the averaged scores still moves by ~0.02 on noise. The average of the five separate edges barely moves, since it rests on five sets of picks instead of one. **Compare Step 5 features on the average of the five edges; reference +0.076 pts.** The models vary by ~0.019 each, so a gap needs to be about 0.03 to be more than seed luck. (This measure was chosen after seeing both runs; future placebos should keep checking it.) Neither version beats the low-vol rule (+0.141). Results: `walk_forward_20261228_125301.*` (reference), `_141526.*` (noise).
 
 ### Completed — Full Search Evaluation (2026-07-12 → 2026-07-25)
 

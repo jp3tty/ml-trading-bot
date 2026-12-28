@@ -50,6 +50,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ml.binary_feature_builder import BinaryFeatureBuilder
 from ml.binary_search import BinaryHyperparameterSearch
 from data_collection.bar_filters import LEGACY_DIRS, regular_hours_only, wants_regular_hours
+from data_collection.non_stocks import NON_STOCKS
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -177,6 +178,52 @@ def trailing_vol(parquet_path, times_ns):
     return out
 
 
+def market_columns(context_dir):
+    """Market conditions at each regular-hours bar, from SPY and VIXY 4h bars:
+    SPY trailing vol, SPY return over VOL_WINDOW bars (~2 weeks), SPY distance from
+    its 130-bar average (~11 weeks), and VIXY return over 10 bars (~4 days)."""
+    close = {s: regular_hours_only(pd.read_parquet(f"{context_dir}/4h/{s}.parquet"))['close'].astype(float)
+             for s in ('SPY', 'VIXY')}
+    spy, vixy = close['SPY'], close['VIXY'].reindex(close['SPY'].index).ffill()
+    return pd.DataFrame({
+        'spy_vol': np.log(spy).diff().rolling(VOL_WINDOW).std(),
+        'spy_ret': spy.pct_change(VOL_WINDOW),
+        'spy_vs_avg': spy / spy.rolling(130).mean() - 1,
+        'vixy_ret': vixy.pct_change(10),
+    })
+
+
+def extra_features(kind, times, vol, context_dir=None):
+    """Step 5 columns that need other symbols' bars, so they can't live in the
+    per-symbol cache. Uses only the bar being scored and earlier ones.
+
+    market:   the market_columns() of the bar. The same for every stock on a bar, so
+              they can only help by changing how the model reads its other features.
+
+    vol-rank: (1) the stock's trailing-vol percentile among all names on the bar
+              (0 = calmest, 1 = most volatile), (2) log of its vol / the bar's median.
+    noise:    two random columns. A placebo: shows how far results move when the
+              added columns carry no information.
+    """
+    if kind == 'noise':
+        return np.random.default_rng(42).random((len(times), 2), dtype=np.float32)
+    if kind == 'market':
+        mkt = market_columns(context_dir)
+        pos = mkt.index.get_indexer(pd.to_datetime(times, utc=True))
+        if (pos < 0).mean() > 0.001:
+            raise ValueError(f"{(pos < 0).mean():.1%} of samples have no SPY bar in {context_dir}; "
+                             "does it cover the same dates as --data-dir?")
+        cols = mkt.values[pos]
+        cols[pos < 0] = np.nan
+        return cols.astype(np.float32)
+    df = pd.DataFrame({'t': times, 'v': vol})
+    bar = df.groupby('t')['v']
+    rank = (bar.rank() - 1) / (bar.transform('count') - 1).clip(lower=1)
+    floor = 1e-6   # a price that never moved has vol 0
+    vs_median = np.log(df['v'].clip(lower=floor) / bar.transform('median').clip(lower=floor))
+    return np.column_stack([rank, vs_median]).astype(np.float32)
+
+
 def topk_per_bar(times, y_true, y_proba, live_ret, k):
     """At each bar timestamp, take the k highest-scored symbols. Returns their
     label hit rate and mean live-rules return, the all-symbol equivalents over
@@ -202,18 +249,39 @@ def topk_calm_half(times, y_proba, vol, live_ret, k):
     return top['r'].mean(), len(top)
 
 
-def evaluate(searcher, params, threshold, X_tr, y_tr, X_te, y_te, t_te, r_te, v_te, top_k):
+def predict_scores(searcher, params, X_tr, y_tr, X_te, ensemble):
+    """Test-set scores from each of `ensemble` models, shape (ensemble, n_test).
+
+    One model is the champion setup unchanged. With more, each member uses its own
+    seed and a random 80% of rows and columns per tree. XGBoost is deterministic
+    without that sampling, so changing the seed alone would give identical models.
+    """
+    scores = []
+    for seed in range(ensemble):
+        model = searcher.get_classifier(params['classifier'], params['n_estimators'], params['max_depth'])
+        if ensemble > 1:
+            model.set_params(random_state=seed)
+            if 'subsample' in model.get_params():
+                model.set_params(subsample=0.8, colsample_bytree=0.8)
+        model.fit(X_tr, y_tr)
+        scores.append(model.predict_proba(X_te)[:, 1])
+    return np.array(scores)
+
+
+def evaluate(searcher, params, threshold, X_tr, y_tr, X_te, y_te, t_te, r_te, v_te, top_k, ensemble=1):
     scaler = StandardScaler()
     X_tr = scaler.fit_transform(X_tr)
     X_te = scaler.transform(X_te)
-    model = searcher.get_classifier(params['classifier'], params['n_estimators'], params['max_depth'])
-    model.fit(X_tr, y_tr)
-    proba = model.predict_proba(X_te)[:, 1]
+    scores = predict_scores(searcher, params, X_tr, y_tr, X_te, ensemble)
+    proba = scores.mean(axis=0)
 
     base = y_te.mean()
     pr_auc = average_precision_score(y_te, proba)
     fired = proba >= threshold
     topk_prec, topk_base, topk_ret, topk_ret_base, topk_n = topk_per_bar(t_te, y_te, proba, r_te, top_k)
+    # Each member on its own: how much the edge moves by luck of the seed
+    members = {f'member{m}_top{top_k}_live_edge': topk_per_bar(t_te, y_te, s, r_te, top_k)[2] - topk_ret_base
+               for m, s in enumerate(scores)} if ensemble > 1 else {}
     # Volatility-only control: same bars, ranked by trailing vol instead of the model
     _, _, v_ret, _, _ = topk_per_bar(t_te, y_te, v_te, r_te, top_k)
     # Low-volatility control: the same ranking flipped (least volatile first)
@@ -243,6 +311,7 @@ def evaluate(searcher, params, threshold, X_tr, y_tr, X_te, y_te, t_te, r_te, v_
         f'combo_top{top_k}_live_ret': c_ret,
         f'combo_top{top_k}_live_edge': c_ret - topk_ret_base,
         f'combo_top{top_k}_n': c_n,
+        **members,
     }
 
 
@@ -272,6 +341,14 @@ def main():
     ap.add_argument('--top-k', type=int, default=5, help='Names bought per bar in the top-k metric (live: 5)')
     ap.add_argument('--workers', type=int, default=os.cpu_count())
     ap.add_argument('--no-cache', action='store_true')
+    ap.add_argument('--exclude-funds', action='store_true',
+                    help='Drop ETFs, closed-end funds and preferreds (data_collection/non_stocks.py)')
+    ap.add_argument('--features', choices=['vol-rank', 'market', 'noise'],
+                    help='Step 5: extra columns to add (see extra_features)')
+    ap.add_argument('--context-dir', default='saved_data/market_context_202612',
+                    help='SPY/VIXY bars for --features market')
+    ap.add_argument('--ensemble', type=int, default=1,
+                    help='Average the scores of this many models per fold (steadier, N times slower)')
     ap.add_argument('--skip-legacy', action='store_true', help='Skip the legacy symbol-split comparison')
     args = ap.parse_args()
 
@@ -290,6 +367,13 @@ def main():
     files = sorted(glob.glob(f"{args.data_dir}/*.parquet"))
     if args.max_files and args.max_files < len(files):
         files = sorted(random.Random(args.seed).sample(files, args.max_files))
+    excluded = []
+    if args.exclude_funds:
+        # After sampling, so the remaining stocks match a run without this flag
+        symbol = lambda f: os.path.splitext(os.path.basename(f))[0]
+        excluded = [symbol(f) for f in files if symbol(f) in NON_STOCKS]
+        files = [f for f in files if symbol(f) not in NON_STOCKS]
+        logging.info(f"Excluded {len(excluded)} funds/preferreds: {' '.join(excluded)}")
     logging.info(f"Building features for {len(files)} symbols ({args.workers} workers)...")
 
     cache_dir = None if args.no_cache else CACHE_DIR
@@ -308,6 +392,9 @@ def main():
     keep = ~np.isnan(live_ret) & (price >= args.min_price)
     X, y, times, label_end, live_ret, vol = (X[keep], y[keep], times[keep], label_end[keep],
                                              live_ret[keep], vol[keep])
+    if args.features:
+        X = np.hstack([X, extra_features(args.features, times, vol, args.context_dir)])
+        logging.info(f"Added '{args.features}' columns: {X.shape[1]} features")
     t_idx = pd.to_datetime(times, utc=True)
     end_idx = pd.to_datetime(label_end, utc=True)
     logging.info(f"{len(built)} symbols, {len(y):,} samples, base rate {y.mean():.1%}, "
@@ -321,7 +408,7 @@ def main():
         cut = int(len(y) * 0.8)
         logging.info("Fold legacy (symbol-ordered 80/20, same dates in train and test)...")
         r = evaluate(searcher, params, threshold, X[:cut], y[:cut], X[cut:], y[cut:], times[cut:],
-                     live_ret[cut:], vol[cut:], args.top_k)
+                     live_ret[cut:], vol[cut:], args.top_k, args.ensemble)
         rows.append({'fold': 'legacy_symbol_split', 'test_start': t_idx[cut:].min().date(),
                      'test_end': t_idx[cut:].max().date(), 'purged': 0, **r})
         logging.info(f"  ROC-AUC {r['roc_auc']:.3f}  PR-lift {r['pr_lift']:.2f}x")
@@ -337,7 +424,7 @@ def main():
         logging.info(f"Fold {i}: test {start.date()} – {end.date()}, "
                      f"train {train.sum():,} (purged {(before & ~train).sum():,}), test {test.sum():,}")
         r = evaluate(searcher, params, threshold, X[train], y[train], X[test], y[test], times[test],
-                     live_ret[test], vol[test], args.top_k)
+                     live_ret[test], vol[test], args.top_k, args.ensemble)
         rows.append({'fold': i, 'test_start': start.date(), 'test_end': end.date(),
                      'purged': int((before & ~train).sum()), **r})
         logging.info(f"  ROC-AUC {r['roc_auc']:.3f}  PR-lift {r['pr_lift']:.2f}x  "
@@ -362,6 +449,10 @@ def main():
         'params': params,
         'min_price': args.min_price,
         'threshold': threshold,
+        'data_dir': args.data_dir,
+        'excluded_symbols': excluded,
+        'extra_features': args.features,
+        'ensemble': args.ensemble,
         'n_symbols': len(built),
         'n_samples': int(len(y)),
         'date_range': [str(t_idx.min().date()), str(t_idx.max().date())],
@@ -419,6 +510,11 @@ def main():
           f"{summary[f'combo_top{k}_live_edge_positive_folds']}/{len(wf)} folds; beats low-vol in "
           f"{summary['combo_beats_lowvol_folds']}/{len(wf)}, beats model in "
           f"{summary['combo_beats_model_folds']}/{len(wf)} folds")
+    if args.ensemble > 1:
+        means = [wf[f'member{m}_top{k}_live_edge'].mean() * 100 for m in range(args.ensemble)]
+        print(f"Averaged {args.ensemble} models. Edge of each one alone: "
+              f"{' '.join(f'{v:+.3f}' for v in means)} pts "
+              f"(average {np.mean(means):+.3f}, spread {np.std(means, ddof=1):.3f})")
     print(f"\nSaved: {out_csv}")
 
 

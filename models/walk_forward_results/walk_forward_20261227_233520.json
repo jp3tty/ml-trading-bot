@@ -1,0 +1,42 @@
+{
+  "params_file": "models/binary_search_results/champion_params_20260718_155350.json",
+  "params": {
+    "window_size": 30,
+    "horizon": 12,
+    "take_profit": 0.01,
+    "stop_loss": 0.008,
+    "classifier": "xgboost",
+    "n_estimators": 200,
+    "max_depth": 10,
+    "min_precision": 0.5
+  },
+  "min_price": 10.0,
+  "threshold": 0.8142310976982117,
+  "n_symbols": 300,
+  "n_samples": 608925,
+  "date_range": [
+    "2022-02-04",
+    "2026-12-18"
+  ],
+  "n_folds": 16,
+  "roc_auc_mean": 0.5409495846584174,
+  "roc_auc_min": 0.5214996780491388,
+  "roc_auc_max": 0.5643504892944773,
+  "pr_lift_mean": 1.068351170071337,
+  "top5_lift_mean": 0.04404723695833603,
+  "top5_lift_positive_folds": 16,
+  "top5_live_ret_mean": 0.0010582651011645794,
+  "top5_live_edge_mean": 0.0010144076077267528,
+  "top5_live_edge_positive_folds": 14,
+  "vol_top5_live_edge_mean": -0.00400328915566206,
+  "vol_top5_live_edge_positive_folds": 1,
+  "model_beats_vol_folds": 16,
+  "lowvol_top5_live_edge_mean": 0.0012904528994113207,
+  "lowvol_top5_live_edge_positive_folds": 13,
+  "model_beats_lowvol_folds": 5,
+  "combo_top5_live_ret_mean": 0.0010618746746331453,
+  "combo_top5_live_edge_mean": 0.0010180170647799969,
+  "combo_top5_live_edge_positive_folds": 14,
+  "combo_beats_lowvol_folds": 7,
+  "combo_beats_model_folds": 8
+}
