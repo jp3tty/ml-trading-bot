@@ -33,6 +33,9 @@ STOP_LOSS_PCT   = 0.020   # -2.0%: wider than training labels to survive intrada
 USE_TAKE_PROFIT = True    # +2.5%: maintains 1.25× R/R ratio with wider stop
 TAKE_PROFIT_PCT = 0.025
 MIN_SELL_PNL_PCT = 0.005  # +0.5%: ML SELL won't fire below this gain (filters noise)
+EARLY_SELL = False        # True lets the SELL model close positions above MIN_SELL_PNL_PCT. Off since
+                          # 2026-12-28: it lowered simulated returns (ML_TRADING_PLAN.md). The model
+                          # still scores and logs every position; exits are bracket or max hold.
 WATCHLIST_INVALID_PCT = 0.5  # log a loud alert if >=50% of scraped tickers aren't real Alpaca symbols
 REENTRY_COOLDOWN_DAYS = 7  # after exiting a symbol, don't re-buy it for this many calendar days
                            # (~the BUY model's 12-bar / 4h horizon in trading time). The detector
@@ -383,6 +386,9 @@ class MLTrader:
                         f"{symbol}: SELL gated — P&L {pnl_pct*100:+.2f}% "
                         f"below minimum +{MIN_SELL_PNL_PCT*100:.1f}%"
                     )
+                    should_sell = False
+                elif should_sell and not EARLY_SELL:
+                    logging.info(f"{symbol}: SELL signal ignored — early selling is off")
                     should_sell = False
 
                 if force_close and not should_sell:

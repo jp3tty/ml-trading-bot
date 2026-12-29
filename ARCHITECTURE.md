@@ -386,7 +386,7 @@ Each model is promoted to production as a `.pkl` file, independent of the other.
 **4-hour bars for training, FinViz for candidate selection.**
 4h bars strike a balance between intraday noise and the multi-day momentum that FinViz screeners capture. The screener narrows the universe to high-momentum, high-volume candidates at runtime, so the model only needs to make a binary decision on pre-filtered setups rather than scanning the entire market.
 
-**SELL gated by minimum P&L (+0.5%).**
+**SELL gated by minimum P&L (+0.5%).** *Since 2026-12-28 early selling is off (`EARLY_SELL = False`): the SELL model scores and logs, but only the bracket and the max-hold rule close positions. The gate below applies if it is turned back on.*
 The SELL model is intentionally tuned for high sensitivity (recall-first, threshold=0.040), which means it fires readily — including on positions that have moved against entry. The stop-loss bracket handles downside exits; the ML SELL model should only accelerate exits from profitable positions. A `MIN_SELL_PNL_PCT = 0.005` gate in `ml_trader.py` suppresses SELL signals when P&L is below +0.5%, filtering out noise-driven exits without retraining the model. The +0.5% floor is half the take-profit target (+1.0%), confirming real upward movement before an early exit is allowed.
 
 P&L is computed directly as `(current_price − avg_entry_price) / avg_entry_price` using the same live price already fetched for inference and `position.avg_entry_price` from Alpaca. This avoids reliance on `position.unrealized_plpc`, which can diverge from the true mark-to-entry P&L in paper trading accounts due to pricing discrepancies — causing the gate to pass when it should block.

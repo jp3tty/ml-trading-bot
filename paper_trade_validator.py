@@ -28,7 +28,7 @@ import pandas as pd
 from alpaca_trading import AlpacaConnection
 from ml.binary_predictor import BinaryBuyPredictor
 from ml.binary_sell_predictor import BinarySellPredictor
-from ml_trader import MLTrader, _get_indicators, REENTRY_COOLDOWN_DAYS
+from ml_trader import MLTrader, _get_indicators, EARLY_SELL, REENTRY_COOLDOWN_DAYS
 
 logging.basicConfig(
     level=logging.INFO,
@@ -612,6 +612,12 @@ def run_scan(symbols=None, min_confidence=0.6, min_sell_confidence=0.3, dry_run=
                         f"{symbol}: SELL gated — P&L {pnl_pct*100:+.2f}% "
                         f"below minimum +{MIN_SELL_PNL_PCT*100:.1f}%  "
                         f"(prob={prediction['probability']:.4f}  entry=${avg_entry:.2f})"
+                    )
+                elif not EARLY_SELL:
+                    action = 'EARLY_SELL_OFF'
+                    logging.info(
+                        f"{symbol}: SELL signal ignored, early selling is off  "
+                        f"(prob={prediction['probability']:.4f}  P&L={pnl_pct*100:+.2f}%)"
                     )
                 elif dry_run:
                     action = 'DRY_RUN_SELL'

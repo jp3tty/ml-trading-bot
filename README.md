@@ -11,7 +11,7 @@ Automated stock trading system using separate binary ML models for entry and exi
 | **BUY** | Generate high-quality entry signals | F-beta (β=0.5) — precision-weighted; target 55%+ live win rate |
 | **SELL** | Detect early signs of decline | Recall — exit fast, miss fewer turns |
 
-The system defaults to **HOLD**. A position is entered when the BUY detector fires. It exits by whichever comes first: the bracket take-profit (+2.5%) or stop-loss (−2.0%), a gated ML SELL signal (only on positions already up ≥ +0.5%), or a max-hold force-close (flat/losing positions past the BUY model's 12-bar horizon).
+The system defaults to **HOLD**. A position is entered when the BUY detector fires. It exits by whichever comes first: the bracket take-profit (+2.5%) or stop-loss (−2.0%), or a max-hold force-close (flat/losing positions past the BUY model's 12-bar horizon).
 
 > **Where things stand (2026-09-28):** The pipeline is stable, but the models have not shown a real edge. Full grid searches found ROC-AUC ≈ 0.55–0.61 for BUY and ≈ 0.52–0.57 for SELL across every combination tried. Losses trace to entry quality (~60% of entries hit the stop). A 2026-09-01 backtest showed no alternative exit policy beats the current one. The next lever is new BUY features (Phase 7). See [Current Status](#current-status).
 
@@ -253,6 +253,7 @@ Each run executes two passes:
 - Fetches all open positions once via `get_held_positions()`. This pass doesn't depend on the watchlist, so held tickers are never missed.
 - Runs the SELL detector on every held ticker.
 - **P&L gate:** a SELL signal is ignored unless `(current_price − avg_entry_price) / avg_entry_price ≥ +0.5%` (`MIN_SELL_PNL_PCT`). The ML SELL only closes small winners. The bracket stop handles downside.
+- **Early selling is off** (`EARLY_SELL = False` in `ml_trader.py`, since 2026-12-28). SELL signals above the gate are logged as `EARLY_SELL_OFF` and nothing is sold.
 - **Max hold:** once a position has been held for `horizon` bars (12 × 4h, read from the BUY champion) *and* P&L ≤ 0, it's force-closed. Winners past the horizon keep riding toward the TP. Entry time comes from replaying `orders.csv`.
 
 **Pass 2 — BUY** (Alpaca most-actives watchlist):
@@ -276,6 +277,7 @@ Each run executes two passes:
 | `STOP_LOSS_PCT` | 0.020 | Bracket stop-loss |
 | `TAKE_PROFIT_PCT` | 0.025 | Bracket take-profit |
 | `MIN_SELL_PNL_PCT` | 0.005 | ML SELL only fires above this gain |
+| `EARLY_SELL` | False | Whether the ML SELL may close positions at all |
 | `REENTRY_COOLDOWN_DAYS` | 7 | Days before a just-exited symbol can be re-bought (0 disables) |
 | `MAX_POSITIONS` | 20 | Max concurrent positions |
 | `WATCHLIST_INVALID_PCT` | 0.5 | Invalid-ticker fraction that triggers the watchlist alarm |
@@ -325,7 +327,7 @@ Each run executes two passes:
 
 Optimised for recall (fast exits). Champion selection requires `precision ≥ 40%`, ranked by F1.
 
-**Status (2026-07-26):** A full 1,152-combo SELL grid search found no combination that qualified as champion (ROC-AUC 0.521–0.566), so this 2026-05-30 model is still live. In practice the +0.5% P&L gate makes it a "take small profits" trigger. The 2026-09-01 backtest put it at about +$51 net versus removing it, and every alternative exit tested (trailing stops at 1.0–2.5%, higher gates) lost money. It stays as-is.
+**Status (2026-07-26):** A full 1,152-combo SELL grid search found no combination that qualified as champion (ROC-AUC 0.521–0.566), so this 2026-05-30 model is still live. In practice the +0.5% P&L gate makes it a "take small profits" trigger. The 2026-09-01 backtest put it at about +$51 net versus removing it, and every alternative exit tested (trailing stops at 1.0–2.5%, higher gates) lost money. It stayed on until 2026-12-28, when a four-year account simulation showed it lowering returns for every picker tested (`ML_TRADING_PLAN.md`). It now only scores and logs.
 
 The `sell_threshold=0.005` (0.5% decline = SELL label) was inadvertently dropped from the quick search space in earlier runs, capping achievable precision at ~34–35%. Restoring it allowed the search to find the current champion at 41.3% precision. This threshold should remain in the quick search space.
 

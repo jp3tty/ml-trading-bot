@@ -10,6 +10,7 @@ MIN_SCORES = 20   # below this, a percentage says more about luck than the model
 
 SELL_OUTCOMES = {
     "PNL_GATE": "Held back: gain under 0.5%",
+    "EARLY_SELL_OFF": "Ignored: early selling is off",
     "SELL_ORDER": "Sell order placed",
     "MAX_HOLD_ORDER": "Closed: held too long",
     "NO_ACTION": "No action",
