@@ -700,6 +700,7 @@ Losses trace to entry quality, not exits (see 2026-09-01 backtest), so Phase 7 t
 - [ ] **Step 5 — Market-context features, added in groups and ablated under walk-forward**: (a) SPY trend/volatility, (b) relative strength vs SPY and sector, (c) relative volume, gap, time of day. Hyperparameters fixed at champion values — no full grid. *Baseline to beat (2026-11-24): top-5 return edge +0.076 pts, 12/15 full folds, on `historical_4h_2026`.* *Bar raised (2026-12-02): also beat the low-volatility rule — top-5 by lowest trailing 30-bar vol, edge +0.153 pts, 12/15 full folds (see "Volatility controls"). First feature group: trailing vol and per-bar vol rank.*
   - *Reference updated (2026-12-28), data to 2026-12-24, funds excluded: model +0.081 pts (12/15 full folds), low-vol rule +0.141 (13/15). See "Step 5 — refreshed baseline and first features".*
   - [x] **Per-bar vol rank and vol vs. median — rejected (2026-12-28).** +0.069 pts, below the reference and below a random-noise placebo (+0.117).
+  - [x] **SPY trend/volatility and VIXY change (group a) — rejected (2026-12-28).** Average of five models' edges +0.079 pts vs +0.076 reference; seed error ~0.012.
 - [x] **Step 6 — Cheap regime-filter test on live trades (2026-10-12).** Rejected — no filter helped. See "Phase 7 progress".
 - [ ] **Step 7 — Decide against criteria set in advance**: deploy only if the walk-forward **top-5 return edge is positive in most folds and large enough to matter** (target ≥ +0.10 pts/trade), with simulated live-rules P&L positive in most folds. ROC-AUC is secondary: step 3 showed it can rise with no return edge (revised 2026-10-28; was "ROC-AUC ≥ 0.62"). Otherwise consider a rules-based entry instead of more ML tuning.
 - [ ] Ensemble multiple models (deferred until a single model clears step 7)
@@ -1026,6 +1027,34 @@ Findings: vol rank adds nothing measurable (−0.013 vs reference, std error 0.0
 | **Average of the five models' own edges** | **+0.076 pts** | **+0.075 pts** | **−0.001** |
 
 Picking from the averaged scores still moves by ~0.02 on noise. The average of the five separate edges barely moves, since it rests on five sets of picks instead of one. **Compare Step 5 features on the average of the five edges; reference +0.076 pts.** The models vary by ~0.019 each, so a gap needs to be about 0.03 to be more than seed luck. (This measure was chosen after seeing both runs; future placebos should keep checking it.) Neither version beats the low-vol rule (+0.141). Results: `walk_forward_20261228_125301.*` (reference), `_141526.*` (noise).
+
+**Market features: no gain (2026-12-28).** `--features market` adds SPY 30-bar vol, SPY 30-bar return, SPY vs its 130-bar average and VIXY 10-bar return. Over 15 full folds the average of the five models' edges is +0.079 pts (14/15 folds) vs +0.076 reference and +0.075 noise. Results: `walk_forward_20261228_153141.*`.
+
+**Portfolio simulation of the calm rule (2026-12-28).** `ml/portfolio_sim.py` replays one $20,000 account under the live limits (two scans a day, 5 buys per scan, 20 slots of $1,000, 7-day cooldown, −2%/+2.5% bracket, 12-bar max hold, gap-through stops). 2023-02 → 2026-12-24, 3 bps cost per side, names ≥ $10 and ≥ $100M/day (~207 per scan):
+
+| | Per year on $20,000 (not compounded) |
+|---|---|
+| SPY, bought once and held | +23% |
+| 5 calmest per scan | +5.8% |
+| Random picks (8 runs) | +2.6% (−1.3 to +5.0) |
+| 5 calmest, selling at any scan showing +0.5% (what the live SELL model does in practice) | −2.6% |
+| 5 calmest at 10 bps per side | −2.1% |
+| 5 calmest from the 12 most-traded names (the size of the live list) | −1.1% |
+
+Findings: the per-bar edge does not survive as a strategy. After allowing for its market exposure (beta 0.27), the calm rule earns ~1%/yr, not distinguishable from zero. The live list is only ~12 names per scan after the price/liquidity/fund filters (Sept–Dec 2026), and about 28% of its entries are in the training data, so walk-forward top-5-of-287 results don't describe live picking. Limits: bars include some extended-hours trading; the universe is the training list, not the live screener.
+
+**Portfolio simulation of the model (2026-12-28).** Three seeds trained on the 433 names that were liquid on 20+ days (`walk_forward_20261228_172857.*`; that eligibility uses the whole period, but daily tradability uses only the prior day). Same account and limits as above, to 2026-12-18, 3 bps per side, average per year on $20,000, not compounded:
+
+| Exit rules | Model (2–3 runs) | Calm | Random (3–12 runs) |
+|---|---|---|---|
+| Live bracket −2% / +2.5% | +3.9% (+1.9 to +5.9) | +5.3% | +2.6% (−0.2 to +7.1) |
+| Live bracket, plus selling at +0.5% as the live SELL model does | −1.6% | −2.6%* | about −4%* |
+| Wider bracket −5% / +6.25% | +9.3% | +7.1% | +10.2% |
+| No bracket, sell after 12 bars (~1 week) | +7.2% | +6.1% | +13.4% |
+
+*From the earlier runs through 2026-12-24.
+
+Findings: (1) the model's result sits inside the range of random picks, so it doesn't meet Step 7. (2) Selling at +0.5% hurts all three pickers. (3) The tight bracket holds back random picks most; wider exits earn more, mainly by staying in a rising market. After market exposure, no combination has a return distinguishable from zero, and SPY held earned about +23%. The exit comparison is exploratory: few runs, one market period.
 
 ### Completed — Full Search Evaluation (2026-07-12 → 2026-07-25)
 

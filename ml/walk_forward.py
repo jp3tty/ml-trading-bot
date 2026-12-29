@@ -268,12 +268,14 @@ def predict_scores(searcher, params, X_tr, y_tr, X_te, ensemble):
     return np.array(scores)
 
 
-def evaluate(searcher, params, threshold, X_tr, y_tr, X_te, y_te, t_te, r_te, v_te, top_k, ensemble=1):
-    scaler = StandardScaler()
+def evaluate(searcher, params, threshold, X_tr, y_tr, X_te, y_te, t_te, r_te, v_te, top_k, ensemble=1, keep_scores=None):
+    scaler = StandardScaler(copy=False)   # scales the caller's arrays in place, to save memory
     X_tr = scaler.fit_transform(X_tr)
     X_te = scaler.transform(X_te)
     scores = predict_scores(searcher, params, X_tr, y_tr, X_te, ensemble)
     proba = scores.mean(axis=0)
+    if keep_scores is not None:
+        keep_scores.append(scores)
 
     base = y_te.mean()
     pr_auc = average_precision_score(y_te, proba)
@@ -349,6 +351,8 @@ def main():
                     help='SPY/VIXY bars for --features market')
     ap.add_argument('--ensemble', type=int, default=1,
                     help='Average the scores of this many models per fold (steadier, N times slower)')
+    ap.add_argument('--names', help='CSV with a symbol column: use only these stocks')
+    ap.add_argument('--save-scores', action='store_true', help='Keep test-fold scores for portfolio_sim.py')
     ap.add_argument('--skip-legacy', action='store_true', help='Skip the legacy symbol-split comparison')
     args = ap.parse_args()
 
@@ -365,6 +369,9 @@ def main():
     logging.info(f"Params: {params_path}  threshold={threshold:.4f}")
 
     files = sorted(glob.glob(f"{args.data_dir}/*.parquet"))
+    if args.names:
+        wanted = set(pd.read_csv(args.names, keep_default_na=False)['symbol'])
+        files = [f for f in files if os.path.splitext(os.path.basename(f))[0] in wanted]
     if args.max_files and args.max_files < len(files):
         files = sorted(random.Random(args.seed).sample(files, args.max_files))
     excluded = []
@@ -386,10 +393,13 @@ def main():
     label_end = np.concatenate([b[4] for b in built])
     price = np.concatenate([b[5] for b in built])
     live_ret = np.concatenate([b[6] for b in built])
+    symbols = np.concatenate([np.full(len(b[2]), b[0]) for b in built])
+    built = [(b[0], None, None, b[3]) for b in built]   # free the per-symbol feature copies
     logging.info("Computing trailing volatility for the vol-only control...")
     vol = np.concatenate([trailing_vol(f"{args.data_dir}/{b[0]}.parquet", b[3]) for b in built])
 
     keep = ~np.isnan(live_ret) & (price >= args.min_price)
+    symbols = symbols[keep]
     X, y, times, label_end, live_ret, vol = (X[keep], y[keep], times[keep], label_end[keep],
                                              live_ret[keep], vol[keep])
     if args.features:
@@ -401,13 +411,13 @@ def main():
                  f"{t_idx.min().date()} → {t_idx.max().date()}")
 
     searcher = BinaryHyperparameterSearch.__new__(BinaryHyperparameterSearch)
-    rows = []
+    rows, saved = [], []
 
     if not args.skip_legacy:
         # Legacy split: symbol-ordered concatenation, last 20% of rows as test
         cut = int(len(y) * 0.8)
         logging.info("Fold legacy (symbol-ordered 80/20, same dates in train and test)...")
-        r = evaluate(searcher, params, threshold, X[:cut], y[:cut], X[cut:], y[cut:], times[cut:],
+        r = evaluate(searcher, params, threshold, X[:cut].copy(), y[:cut], X[cut:].copy(), y[cut:], times[cut:],
                      live_ret[cut:], vol[cut:], args.top_k, args.ensemble)
         rows.append({'fold': 'legacy_symbol_split', 'test_start': t_idx[cut:].min().date(),
                      'test_end': t_idx[cut:].max().date(), 'purged': 0, **r})
@@ -423,8 +433,12 @@ def main():
             continue
         logging.info(f"Fold {i}: test {start.date()} – {end.date()}, "
                      f"train {train.sum():,} (purged {(before & ~train).sum():,}), test {test.sum():,}")
+        fold_scores = []
         r = evaluate(searcher, params, threshold, X[train], y[train], X[test], y[test], times[test],
-                     live_ret[test], vol[test], args.top_k, args.ensemble)
+                     live_ret[test], vol[test], args.top_k, args.ensemble, fold_scores)
+        if args.save_scores:
+            saved.append(pd.DataFrame({'time': t_idx[test], 'symbol': symbols[test],
+                                       **{f'score{m}': s for m, s in enumerate(fold_scores[0])}}))
         rows.append({'fold': i, 'test_start': start.date(), 'test_end': end.date(),
                      'purged': int((before & ~train).sum()), **r})
         logging.info(f"  ROC-AUC {r['roc_auc']:.3f}  PR-lift {r['pr_lift']:.2f}x  "
@@ -441,6 +455,11 @@ def main():
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_csv = f"{RESULTS_DIR}/walk_forward_{ts}.csv"
     res.to_csv(out_csv, index=False)
+
+    if saved:
+        scores_path = f"saved_data/scores_{ts}.parquet"
+        pd.concat(saved).to_parquet(scores_path)
+        logging.info(f"Scores for ml/portfolio_sim.py: {scores_path}")
 
     wf = res[res['fold'] != 'legacy_symbol_split']
     k = args.top_k
